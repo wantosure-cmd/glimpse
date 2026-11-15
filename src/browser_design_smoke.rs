@@ -1,6 +1,9 @@
 //! Opt-in, read-only design regression. Events enter through the native input hook.
 use super::*;
 pub(super) struct DesignSmoke {
+    pub tree_regions: HashMap<PathBuf, Rect>,
+    sidebar_root: Option<PathBuf>,
+    sidebar_rows: Vec<serde_json::Value>,
     pub sticky_stats: Option<(media_browser::domain::Counts,u64,Rect)>,
     pub sort_combo: Option<Rect>,
     pub sort_options: Vec<(SortField, Rect)>,
@@ -39,6 +42,9 @@ pub(super) struct DesignSmoke {
 impl DesignSmoke {
     pub fn new(output: PathBuf) -> Self {
         Self {
+            tree_regions: HashMap::new(),
+            sidebar_root: None,
+            sidebar_rows: vec![],
             sticky_stats: None,
             sort_combo: None,
             sort_options: Vec::new(),
@@ -159,6 +165,7 @@ impl DesignSmoke {
         let mut row = serde_json::json!({"name":name,"screen":rect(ctx.content_rect()),"pixels_per_point":ctx.pixels_per_point(),"sidebar_open":b.sidebar_open,"sidebar_pinned":b.pinned,"toolbar_sidebar":self.toolbar_sidebar.map(rect),"toolbar_search":self.toolbar_search.map(rect),"toolbar_refresh":self.toolbar_refresh.map(rect),"toolbar_folder":self.toolbar_folder.map(rect),"toolbar_settings":self.toolbar_settings.map(rect),"toolbar_brand":self.toolbar_brand.map(rect),"performance":self.performance_rect.map(rect),"toolbar_filter":self.toolbar_filter.map(rect),"settings":b.workspace.settings_open,"command":b.workspace.command_open,"category":format!("{:?}",b.workspace.category),"settings_rect":b.workspace.settings_rect.map(rect),"command_rect":b.workspace.command_rect.map(rect),"query":b.workspace.query,"selected":b.workspace.selected,"filter":format!("{:?}",b.settings.filter),"video_rotate":b.player.as_ref().and_then(|p|p.lock().unwrap().number("video-rotate")),"popup_open":egui::Popup::is_any_open(ctx),"menu_rect":self.menu_rect.map(rect),"rotation_regions":self.rotation_regions.iter().map(|(k,r)|(*k,rect(*r))).collect::<Vec<_>>(),"status":b.status,"transport":b.detail_layout.transport.map(rect),"seek":b.detail_layout.seek.map(rect),"volume_slider":b.detail_layout.volume.map(rect),"play_pause":b.detail_layout.play_pause.map(rect),"mute_button":b.detail_layout.mute.map(rect),"expand_button":b.detail_layout.expand.map(rect),"current_time":b.detail_layout.current_time.map(rect),"total_time":b.detail_layout.total_time.map(rect),"volume":b.volume,"muted":b.muted,"pause":b.player.as_ref().and_then(|p|p.lock().unwrap().text("pause")),"time":b.player.as_ref().and_then(|p|p.lock().unwrap().number("time-pos")),"duration":b.player.as_ref().and_then(|p|p.lock().unwrap().number("duration")),"video_region":b.video_region.map(|(_,r)|rect(r)),"display_size":b.player.as_ref().and_then(|p|p.lock().unwrap().display_size())});
         row["detail_open"] = serde_json::json!(b.detail.is_some());
         row["detail_close"] = serde_json::json!(b.detail_layout.close.map(rect));
+        row["detail_close_visual"] = serde_json::json!(b.detail_layout.close_visual.map(rect));
         row["window_controls"] = serde_json::json!([
             self.window_minimize.map(rect),
             self.window_maximize.map(rect),
@@ -182,8 +189,10 @@ impl DesignSmoke {
                 .lookup
                 .get(&d.id)
                 .map(|i| format!("{:?}", p.snapshot.files[*i].file.kind)))));
+        row["thumbnail_images"]=serde_json::json!(b.detail_layout.thumbnail_images.iter().map(|(id,r)|serde_json::json!({"id":id,"rect":rect(*r)})).collect::<Vec<_>>());
         row["detail_id"]=serde_json::json!(b.detail.as_ref().map(|d|d.id));
         row["player_media"]=serde_json::json!(b.player_media);
+        row["native_window"]=b.native_chrome.diagnostic();
         row["video_fullscreen"]=serde_json::json!(b.video_fullscreen.is_some());
         row["os_fullscreen"]=serde_json::json!(ctx.input(|i|i.viewport().fullscreen));
         row["fullscreen_button"]=serde_json::json!(b.detail_layout.fullscreen_button.map(rect));
@@ -935,6 +944,7 @@ impl DesignSmoke {
                             (a.min - b.min).length() > 0.25 || (a.size() - b.size()).length() > 0.25
                         })
                 {
+                    self.capture(b, ctx, "navigation-target-mismatch");
                     self.finish(ctx, Some("Image/video navigation targets moved"));
                     return;
                 }
@@ -1205,20 +1215,23 @@ impl DesignSmoke {
         let ready=b.player.as_ref().is_some_and(|p|p.lock().unwrap().has_presented_frame());
         // Screenshot commands complete on a later native frame. Hold each state
         // before injecting the next click/key or resizing the OS window.
+        // Fullscreen now reveals transport on activity; inspect the idle canvas
+        // only after the real inactivity delay, retaining the existing checks.
+        if matches!(self.phase,3|7) && b.video_fullscreen_activity.elapsed()<Duration::from_millis(2200) {return;}
         let capture_name=match self.phase {
             1=>Some("detail-large-arrows"),2=>Some("detail-compact-footer"),
             3=>Some("video-fullscreen-landscape"),4=>Some("video-fullscreen-paused"),
             5=>Some("video-restored-from-fullscreen"),6=>Some("portrait-compact-footer"),
             7=>Some("video-fullscreen-portrait"),8=>Some("portrait-restored"),
             10=>Some("sticky-media-counts"),11=>Some("sticky-counts-narrow"),
-            13=>Some("sticky-counts-scale200"),14=>Some("detail-corner-scale200"),_=>None,
+            13=>Some("sticky-counts-scale200"),14=>Some("detail-corner-scale200"),16=>Some("video-footer-scale200"),17=>Some("video-footer-narrow"),18=>Some("video-footer-thumbnail-click"),_=>None,
         };
         if !self.captured {
-            if matches!(self.phase,2|6) && !ready {return;}
+            if matches!(self.phase,2|6|16|17|18) && !ready {return;}
             if matches!(self.phase,3|7) && (!ctx.input(|i|i.viewport().fullscreen==Some(true))
                 || self.at.elapsed()<Duration::from_millis(2400)) {return;}
             if matches!(self.phase,5|8) && ctx.input(|i|i.viewport().fullscreen==Some(true)){return;}
-            if self.phase==11 && screen.width()>410.{return;}
+            if matches!(self.phase,11|17) && screen.width()>410.{return;}
             if self.phase==13 && (ctx.pixels_per_point()-2.).abs()>0.02{return;}
             if let Some(name)=capture_name {
                 self.capture(b,ctx,name);self.captured=true;self.at=Instant::now();return;
@@ -1235,8 +1248,8 @@ impl DesignSmoke {
             2=>{
                 if !ready || b.player_media!=Some(landscape){return;}
                 let canvas=b.detail_layout.canvas.unwrap();
-                if screen.bottom()-canvas.bottom()>64.5 || b.detail_layout.strip.is_none_or(|r|r.height()>30.5)
-                    || b.detail_layout.thumbnails.iter().any(|(_,r)|r.height()>24.5) {
+                if screen.bottom()-canvas.bottom()>64.5 || b.detail_layout.strip.is_none_or(|r|r.height()>42.5)
+                    || b.detail_layout.thumbnails.iter().any(|(_,r)|r.height()<39.5 || r.width()<70.5) {
                     Some("Video footer was not compacted as a whole")
                 }else if b.detail_layout.close.is_none_or(|r|!r.contains(corner)) {Some("Detail close misses viewport corner")}
                 else {self.click(b.detail_layout.fullscreen_button.unwrap().center());None}
@@ -1278,7 +1291,7 @@ impl DesignSmoke {
             }
             10=>{
                 if self.sticky_stats.is_none_or(|(c,f,_)|c.images!=2 || c.videos!=2 || f!=1){Some("Sticky counts do not match root's media")}
-                else {ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(400.,720.)));None}
+                else {ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(400.,720.)));None}
             }
             11=>{
                 if screen.width()>410.{return;}
@@ -1300,6 +1313,17 @@ impl DesignSmoke {
             }
             15=>{
                 if b.detail.is_some(){Some("Scaled corner click failed")}
+                else {b.open_detail(landscape);None}
+            }
+            16=>{ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(400.,720.)));None}
+            17=>{
+                if screen.width()>410. {return;}
+                if let Some((_,rect))=b.detail_layout.thumbnails.iter().find(|(id,_)|*id==portrait) {
+                    self.click(rect.center());None
+                }else {Some("Narrow video strip lacks next thumbnail")}
+            }
+            18=>{
+                if b.detail.as_ref().is_none_or(|v|v.id!=portrait) {Some("Enlarged thumbnail click did not switch media")}
                 else {ctx.set_zoom_factor(1./ctx.native_pixels_per_point().unwrap_or(1.));self.finish(ctx,None);return;}
             }
             _=>None,
@@ -1313,10 +1337,31 @@ impl DesignSmoke {
         }
         if b.prepared.as_ref().is_none_or(|p|!p.snapshot.finished) || b.prepare_dirty
             || self.at.elapsed()<Duration::from_millis(250) {return;}
-        if self.phase==24 {self.finish(ctx,None);return;}
+        if self.phase>=28 {
+            let p = b.prepared.as_ref().unwrap();
+            if p.revision != b.revision { return; }
+            if self.phase == 28 {
+                self.sidebar_root=Some(p.snapshot.root.clone());
+                b.pinned=true;
+                self.advance(); return;
+            }
+            let root=self.sidebar_root.clone().unwrap();
+            let expected=match self.phase { 30=>root.join("folder2/nested10"),31=>root.join("folder1"),_=>root.clone() };
+            if self.phase>=30 {
+                if p.snapshot.root != expected {self.finish(ctx,Some("Sidebar click failed to open real folder"));return;}
+                self.sidebar_rows.push(serde_json::json!({"root":p.snapshot.root,"tree_root":p.tree.snapshot.root,
+                    "rows":self.tree_regions.keys().collect::<Vec<_>>(),
+                    "depth":p.snapshot.root.strip_prefix(&p.tree.snapshot.root).unwrap().components().count()}));
+                b.snapshot_image(ctx,&format!("sidebar-navigation-{}.png",self.phase));
+            }
+            if self.phase==32 {self.finish(ctx,None);return;}
+            let target=match self.phase {29=>root.join("folder2/nested10"),30=>root.join("folder1"),_=>root};
+            let Some(hit)=self.tree_regions.get(&target) else{return;};
+            self.click(hit.center()); self.advance(); return;
+        }
         let case=self.phase/4;
-        let field=[SortField::Name,SortField::Modified,SortField::Size][case/2];
-        let descending=case%2==1;
+        let field=if case==6 {SortField::Folder}else{[SortField::Name,SortField::Modified,SortField::Size][case/2]};
+        let descending=case!=6 && case%2==1;
         match self.phase%4 {
             0 => {let Some(r)=self.sort_combo else{return;}; self.click(r.center());}
             1 => {
@@ -1336,6 +1381,7 @@ impl DesignSmoke {
                 if p.revision!=b.revision {return;}
                 let relative=|path:&Path|path.strip_prefix(&p.snapshot.root).unwrap().to_string_lossy().replace('\\',"/");
                 self.rows.push(serde_json::json!({"case":case,"sort":format!("{field:?}"),"descending":descending,
+                    "tree_order":p.tree.order.iter().map(|i|relative(&p.tree.snapshot.directories[*i].path)).collect::<Vec<_>>(),
                     "groups":p.view.groups.iter().map(|g|relative(&g.directory)).collect::<Vec<_>>(),
                     "headers":p.layout.headers.iter().filter(|h|h.kind.is_none()).map(|h|relative(&h.directory)).collect::<Vec<_>>(),
                     "sequence":p.view.sequence.iter().map(|id|relative(&p.snapshot.files[p.lookup[id]].file.path)).collect::<Vec<_>>(),
@@ -1415,7 +1461,7 @@ impl DesignSmoke {
         }
     }
     fn finish(&mut self, ctx: &egui::Context, error: Option<&str>) {
-        let report = serde_json::json!({"checks_pass":error.is_none(),"error":error,"phase":self.phase,"rows":self.rows,"scope":"Native egui controlled keyboard/pointer events and actual rendered FBO; not physical input or OS DPI verification"});
+        let report = serde_json::json!({"checks_pass":error.is_none(),"error":error,"phase":self.phase,"rows":self.rows,"sidebar_rows":self.sidebar_rows,"scope":"Native egui controlled keyboard/pointer events and actual rendered FBO; not physical input or OS DPI verification"});
         let _ = std::fs::write(&self.output, serde_json::to_vec_pretty(&report).unwrap());
         self.phase = 255;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);

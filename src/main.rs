@@ -126,6 +126,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             matches!(
                 s.as_str(),
                 "--features-smoke"
+                    | "--daily-smoke"
+                    | "--video-switch-smoke"
+                    | "--transport-smoke"
                     | "--loading-smoke"
                     | "--browser-smoke"
                     | "--folder-smoke"
@@ -141,6 +144,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     | "--gif-smoke"
                     | "--animation-smoke"
                     | "--media-jump-smoke"
+                    | "--gesture-smoke"
                     | "--empty-fold-smoke"
                     | "--watch-smoke"
                     | "--trash-smoke"
@@ -201,6 +205,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         viewport = viewport.with_min_inner_size(media_browser::window_recovery::MINIMUM);
     }
+    if args.iter().any(|s|s=="--detail-ui-start-maximized") {viewport=viewport.with_maximized(true);}
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Glow,

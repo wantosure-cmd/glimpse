@@ -87,7 +87,7 @@ impl Glyph {
     }
 }
 pub(super) fn paint(p: &egui::Painter, rect: Rect, glyph: Glyph, color: Color32) {
-    paint_sized(p,rect,glyph,color,16.);
+    paint_sized(p,rect,glyph,color,super::modern_ui::ICON_SIZE);
 }
 pub(super) fn paint_sized(p: &egui::Painter, rect: Rect, glyph: Glyph, color: Color32, max_size: f32) {
     let size = rect.width().min(rect.height()).min(max_size);
@@ -158,48 +158,31 @@ pub(super) fn collapse(ui: &egui::Ui, openness: f32, response: &egui::Response) 
     );
 }
 pub(super) fn icon_button(ui: &mut egui::Ui, glyph: Glyph, label: &str) -> egui::Response {
-    icon_button_with_size(ui, glyph, label, egui::vec2(28., 28.))
+    icon_button_with_size(ui, glyph, label, egui::Vec2::splat(super::modern_ui::ICON_BUTTON_SIZE))
 }
-/// Window controls share one visible rectangle, icon size and focus treatment.
+/// Large edge hit targets do not enlarge the visible button surface.
+pub(super) fn icon_visual_rect(hit: Rect) -> Rect {
+    Rect::from_center_size(hit.center(), hit.size().min(egui::Vec2::splat(super::modern_ui::ICON_BUTTON_SIZE)))
+}
+/// Shared feedback for toolbar, window, detail, fullscreen and dialog icons.
 pub(super) fn paint_window_control(
-    ui: &egui::Ui,
-    r: Rect,
-    glyph: Glyph,
-    hovered: bool,
-    focused: bool,
+    ui: &egui::Ui, hit: Rect, glyph: Glyph, hovered: bool, focused: bool,
 ) {
-    if hovered || focused {
-        ui.painter().rect_filled(
-            r,
-            6.,
-            if glyph == Glyph::Close {
-                Color32::from_rgb(178, 52, 67)
-            } else {
-                Color32::from_white_alpha(18)
-            },
-        );
+    let r = icon_visual_rect(hit);
+    let enabled = ui.is_enabled();
+    if enabled && (hovered || focused) {
+        ui.painter().rect_filled(r, super::modern_ui::CONTROL_RADIUS, super::modern_ui::ICON_HOVER);
     }
-    if focused {
-        ui.painter().rect_stroke(
-            r,
-            6.,
-            ui.visuals().selection.stroke,
-            egui::StrokeKind::Inside,
-        );
+    if enabled && focused {
+        ui.painter().rect_stroke(r, super::modern_ui::CONTROL_RADIUS,
+            ui.visuals().selection.stroke, egui::StrokeKind::Inside);
     }
-    paint(
-        ui.painter(),
-        r,
-        glyph,
-        if hovered || focused {
-            Color32::WHITE
-        } else {
-            super::modern_ui::MUTED
-        },
-    );
+    paint(ui.painter(), r, glyph, if !enabled {
+        super::modern_ui::MUTED.gamma_multiply(0.45)
+    } else if hovered || focused { super::modern_ui::TEXT } else { super::modern_ui::MUTED });
 }
 pub(super) fn window_button(ui: &mut egui::Ui, glyph: Glyph, label: &str) -> egui::Response {
-    let (r, response) = ui.allocate_exact_size(egui::vec2(28., 28.), egui::Sense::click());
+    let (r, response) = ui.allocate_exact_size(egui::Vec2::splat(super::modern_ui::ICON_BUTTON_SIZE), egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     paint_window_control(ui, r, glyph, response.hovered(), response.has_focus());
     response.on_hover_text(label)
@@ -270,37 +253,7 @@ pub(super) fn icon_button_with_size(
 ) -> egui::Response {
     let (r, response) = ui.allocate_exact_size(size, egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
-    let t = ui.ctx().animate_bool_with_time(
-        response.id.with("hover"),
-        response.hovered() || response.has_focus(),
-        ui.style().animation_time,
-    );
-    if t > 0. {
-        ui.painter()
-            .rect_filled(r, 6., Color32::from_white_alpha((18. * t) as u8));
-    }
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            r,
-            6.,
-            ui.visuals().selection.stroke,
-            egui::StrokeKind::Inside,
-        );
-    }
-    paint(
-        ui.painter(),
-        r,
-        glyph,
-        if ui.is_enabled() {
-            if response.hovered() {
-                Color32::WHITE
-            } else {
-                super::modern_ui::MUTED
-            }
-        } else {
-            ui.visuals().weak_text_color()
-        },
-    );
+    paint_window_control(ui, r, glyph, response.hovered(), response.has_focus());
     response.on_hover_text(label)
 }
 
@@ -326,7 +279,7 @@ pub(super) fn labeled_button(
     if selected || response.hovered() || response.has_focus() {
         ui.painter().rect_filled(
             r,
-            6.,
+            super::modern_ui::CONTROL_RADIUS,
             if selected {
                 ui.visuals().selection.bg_fill
             } else {
@@ -337,7 +290,7 @@ pub(super) fn labeled_button(
     if response.has_focus() {
         ui.painter().rect_stroke(
             r,
-            6.,
+            super::modern_ui::CONTROL_RADIUS,
             ui.visuals().selection.stroke,
             egui::StrokeKind::Inside,
         );

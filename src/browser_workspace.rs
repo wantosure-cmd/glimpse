@@ -327,7 +327,7 @@ fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(5.);
     egui::Frame::new()
         .fill(RAISED)
-        .corner_radius(9)
+        .corner_radius(super::modern_ui::CARD_RADIUS)
         .inner_margin(14.)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -652,7 +652,7 @@ impl Browser {
                         egui::vec2(ui.available_width(), 38.),
                         egui::Sense::hover(),
                     );
-                    ui.painter().rect_filled(r, 7., super::modern_ui::SURFACE);
+                    ui.painter().rect_filled(r, super::modern_ui::CARD_RADIUS, super::modern_ui::SURFACE);
                     ui.painter().rect_stroke(
                         r,
                         7.,
@@ -704,6 +704,7 @@ impl Browser {
                 });
             }
             Category::Shortcuts => {
+                self.gesture_settings(ui);
                 section(ui, media_browser::ui_text!(msg_164b15ab7b65), |ui| {
                     use media_browser::shortcuts::DetailKey;
                     let old = self.shortcuts.clone();
@@ -751,6 +752,14 @@ impl Browser {
                             media_browser::ui_text!(msg_f8cfd254b8e4),
                         ),
                         (media_browser::ui_text!(msg_22ea3f47fee8), "F11"),
+                        (media_browser::ui_text!(msg_60a53514eb92), "Ctrl+D"),
+                        (media_browser::ui_text!(video_speed_keys), "Ctrl+↑ / Ctrl+↓"),
+                        (media_browser::ui_text!(video_seek_keys), "← / →"),
+                        (media_browser::ui_text!(video_volume_keys), "↑ / ↓"),
+                        (media_browser::ui_text!(photo_navigation_keys), "← / →"),
+                        (media_browser::ui_text!(video_mute_key), "M"),
+                        (media_browser::ui_text!(video_reset_speed_key), "R"),
+                        (media_browser::ui_text!(video_restart_key), "Home"),
                         (
                             media_browser::ui_text!(msg_15de0ec4dcfb),
                             media_browser::ui_text!(msg_a6d0103345ea),
@@ -984,15 +993,14 @@ impl Browser {
             Command::Name => self.settings.sort = SortField::Name,
             Command::Modified => self.settings.sort = SortField::Modified,
             Command::Size => self.settings.sort = SortField::Size,
-            Command::Reverse => self.settings.descending = !self.settings.descending,
+            Command::Reverse => {if self.settings.sort!=SortField::Folder {self.settings.descending = !self.settings.descending;}},
             Command::Sidebar => {
                 self.pinned = !self.pinned;
                 self.sidebar_open = self.pinned;
             }
             Command::Fullscreen => {
                 self.fullscreen = !self.fullscreen;
-                self.ctx
-                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                self.apply_fullscreen(self.fullscreen);
             }
             Command::SelectAll => self.select_all(),
             Command::Clear => {
@@ -1059,16 +1067,20 @@ mod tests {
         let old = Config::default();
         let mut json = serde_json::to_value(&old).unwrap();
         json.as_object_mut().unwrap().remove("appearance");
+        json.as_object_mut().unwrap().remove("playback_speed");
         json["volume"] = serde_json::json!(42.0);
         json["pinned"] = serde_json::json!(true);
         let mut config: Config = serde_json::from_value(json).unwrap();
         assert!(!config.appearance.compact);
         assert_eq!(config.volume, 42.);
+        assert_eq!(config.playback_speed, 1.);
         assert!(config.pinned);
         config.appearance.accent_index = 2;
+        config.playback_speed = 1.75;
         let restored: Config =
             serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
         assert_eq!(restored.volume, 42.);
+        assert_eq!(restored.playback_speed, 1.75);
         assert_eq!(restored.appearance.accent_index, 2);
         assert!(restored.pinned);
         let old: Config = serde_json::from_str("{}").unwrap();

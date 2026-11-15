@@ -656,7 +656,7 @@
       "format_template": true
     },
     "msg_13e5048c59b9": {
-      "text": "Loading video or restoring position…",
+      "text": "Preparing playback",
       "source": "正在加载视频或恢复位置…",
       "references": [
         {
@@ -8092,6 +8092,318 @@
         "\"{count} items will be recycled in {seconds} seconds\""
       ],
       "format_template": true
+    },
+    "video_player_start_hint": {
+      "text": "The video player could not start. Check that the application is fully installed, then retry.",
+      "source": "视频播放器未能启动。请确认软件安装完整后重试。",
+      "references": [
+        {
+          "file": "src/browser.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "video_play_failed_hint": {
+      "text": "This video could not be played. Retry or view the error details.",
+      "source": "暂时无法播放此视频。可以重试，或查看错误详情。",
+      "references": [
+        {
+          "file": "src/browser.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "video_error_details": {
+      "text": "Error details",
+      "source": "错误详情",
+      "references": [
+        {
+          "file": "src/browser.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "video_speed_notice": {
+      "text": "Speed: {speed:.2}×",
+      "source": "播放速度：{speed:.2}×",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": true
+    },
+    "video_volume_notice": {
+      "text": "Volume: {volume:.0}%",
+      "source": "音量：{volume:.0}%",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": true
+    },
+    "video_muted_notice": {
+      "text": "Muted",
+      "source": "已静音",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "video_unmuted_notice": {
+      "text": "Unmuted",
+      "source": "已取消静音",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "video_speed_keys": {
+      "text": "Video speed (0.25× per step)",
+      "source": "视频调速（每次0.25倍）",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "video_seek_keys": {
+      "text": "Video back / forward 5 seconds",
+      "source": "视频后退 / 前进5秒",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "video_volume_keys": {
+      "text": "Video volume up / down 5%",
+      "source": "视频增大 / 减小音量5%",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "photo_navigation_keys": {
+      "text": "Photo previous / next",
+      "source": "照片上一张 / 下一张",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "video_mute_key": {
+      "text": "Video mute / unmute",
+      "source": "视频静音 / 取消静音",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "video_reset_speed_key": {
+      "text": "Reset playback speed to 1×",
+      "source": "恢复1倍播放速度",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "video_restart_key": {
+      "text": "Play video from the beginning",
+      "source": "视频从头播放",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "gesture_60bf0740c202": {
+      "source": "不操作",
+      "text": "No action",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_e9d5ca6c1406": {
+      "source": "返回列表",
+      "text": "Back to list",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_9949b1fb5f67": {
+      "source": "最大化 / 还原",
+      "text": "Fullscreen / restore",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_b88f02974ea0": {
+      "source": "上一项",
+      "text": "Previous item",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_f8baad25a051": {
+      "source": "下一项",
+      "text": "Next item",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_e7b8a9655668": {
+      "source": "上一个媒体目录",
+      "text": "Previous media folder",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_8b4863f9a2c6": {
+      "source": "下一个媒体目录",
+      "text": "Next media folder",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_cb4c2831c141": {
+      "source": "鼠标手势",
+      "text": "Mouse gestures",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_3c38994f5fd5": {
+      "source": "启用按住左键滑动手势",
+      "text": "Enable left-button drag gestures",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_2930bc467416": {
+      "source": "触发距离",
+      "text": "Trigger distance",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_bcdfea06ecf3": {
+      "source": "目录跳转只找有视频的目录",
+      "text": "Folder gestures: videos only",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_7c4b19e5f339": {
+      "source": "详情页",
+      "text": "Detail",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_c0fb6bf4415b": {
+      "source": "列表页",
+      "text": "List",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_5c4cbd59c72b": {
+      "source": "向上 ↑",
+      "text": "Up ↑",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_d03f5f188626": {
+      "source": "向下 ↓",
+      "text": "Down ↓",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_9edadb10295a": {
+      "source": "向左 ←",
+      "text": "Left ←",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_6305f3143e6d": {
+      "source": "向右 →",
+      "text": "Right →",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_cc506a0e1d88": {
+      "source": "滑动时预览动作，松开执行；斜滑或滑回起点取消。勾选拖选、控件操作和放大图片平移优先。",
+      "text": "Preview while dragging; release to act. Diagonal drags or returning to the origin cancel. Selection, controls and zoomed-photo panning take priority.",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_b4142b2598c6": {
+      "source": "恢复默认手势",
+      "text": "Reset gestures",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_4d4f9e238612": {
+      "source": " · 松开执行",
+      "text": " · Release",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_4de03bc73368": {
+      "source": " · 无可用目标",
+      "text": " · No target",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "folder_sort_label": {
+      "source": "文件夹",
+      "text": "Folders",
+      "context": "browser_ui",
+      "format_template": false
+    },
+    "folder_sort_hint": {
+      "source": "文件夹按修改时间从新到旧，文件按文件名自然顺序排列",
+      "text": "Folders newest first by modification time; media by natural filename order",
+      "context": "browser_ui",
+      "format_template": false
+    },
+    "folder_sort_fixed": {
+      "source": "新→旧",
+      "text": "Newest",
+      "context": "browser_ui",
+      "format_template": false
     }
   },
   "managed_technical_sources": [

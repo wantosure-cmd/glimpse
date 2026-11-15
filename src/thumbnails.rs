@@ -105,6 +105,9 @@ pub struct ThumbnailStats {
     pub video_fast_header_hits: u64,
     pub full_image_workers: usize,
     pub scaled_jpeg_workers: usize,
+    pub metadata_header_workers: usize,
+    pub metadata_header_jobs: u64,
+    pub geometry_header_reuses: u64,
     pub cache_hits: u64,
     pub decodes: u64,
     pub cache_hit_ms: f64,
@@ -130,6 +133,8 @@ struct State {
     ready: VecDeque<ThumbResult>,
     blocked: HashSet<MediaId>,
     active: HashMap<MediaId, usize>,
+    // At most256 small records, keyed by path + source version. No pixel data.
+    header_meta: VecDeque<(String, ThumbMeta)>,
     // Reuse bounded decoded pixels between progressive levels. JPEG intermediates
     // are released once the clear thumbnail is produced.
     decoded: VecDeque<(String, Arc<image::RgbaImage>, ThumbMeta)>,
@@ -168,13 +173,19 @@ impl ThumbnailService {
             .map(|n| (n.get() / 4).clamp(2, 4) - 2)
             .unwrap_or(0);
         let lend_video_workers = std::thread::available_parallelism().is_ok_and(|n| n.get() >= 8);
+        // One bounded header lane keeps visible dimensions independent of pixel IO.
+        // Virtual drives receive visible image headers only (priority0/1), no
+        // nearby/background reads; full-image concurrency stays two.
+        let header_workers = 1;
         let lanes = [0u8, 0, 2, 2]
             .into_iter()
-            .chain(std::iter::repeat_n(1, extra_jpeg));
+            .chain(std::iter::repeat_n(1, extra_jpeg))
+            .chain(std::iter::repeat_n(3, header_workers));
         {
             let mut state = shared.0.lock().unwrap();
             state.stats.full_image_workers = 2;
             state.stats.scaled_jpeg_workers = extra_jpeg;
+            state.stats.metadata_header_workers = header_workers;
         }
         for lane in lanes {
             let shared = shared.clone();
@@ -199,6 +210,10 @@ impl ThumbnailService {
                                 } else {
                                     None
                                 }
+                            } else if lane == 3 {
+                                state.images.iter().position(|job| local_metadata_header_job(job)
+                                    && !state.active.contains_key(&job.id))
+                                    .and_then(|i| state.images.remove(i))
                             } else if lane == 1 {
                                 state
                                     .images
@@ -229,6 +244,7 @@ impl ThumbnailService {
                                     continue;
                                 }
                                 state.inflight.insert(job.key());
+                                if lane == 3 { state.stats.metadata_header_jobs += 1; }
                                 *state.active.entry(job.id).or_default() += 1;
                                 if job.priority < 4 {
                                     state.foreground_active += 1;
@@ -435,6 +451,7 @@ impl ThumbnailService {
             state.decoded.clear();
             state.decoded_bytes = 0;
             state.jpeg_sources.clear();
+            state.header_meta.clear();
         }
         jobs.retain(|job| !state.blocked.contains(&job.id));
         state.images.clear();
@@ -619,6 +636,11 @@ fn decode_job_with_metadata(
             return Err(media_browser::ui_text!(msg_43aa5799789d).into());
         }
         notify(meta.clone());
+        {
+            let mut lock = state.0.lock().unwrap();
+            if lock.header_meta.len() >= 256 { lock.header_meta.pop_front(); }
+            lock.header_meta.push_back((key, meta.clone()));
+        }
         return Ok(ThumbPixels {
             image: image::RgbaImage::new(0, 0),
             meta,
@@ -634,7 +656,17 @@ fn decode_job_with_metadata(
             }
         }
     } else if job.file.kind == MediaKind::Image {
-        if let Ok(meta) = probe_still_meta(&job.file.path) {
+        let mut geometry = job.clone();
+        geometry.bucket = 0;
+        geometry.region = None;
+        let geometry_key = geometry.key();
+        let known = {
+            let mut lock = state.0.lock().unwrap();
+            let known = lock.header_meta.iter().find(|(key, _)| key == &geometry_key).map(|(_, meta)| meta.clone());
+            if known.is_some() { lock.stats.geometry_header_reuses += 1; }
+            known
+        };
+        if let Ok(meta) = known.map(Ok).unwrap_or_else(|| probe_still_meta(&job.file.path)) {
             if fingerprint(&job.file.path)? == job.file.fingerprint {
                 notify(meta);
             }
@@ -1400,6 +1432,11 @@ fn scaled_jpeg_job(job: &ThumbJob) -> bool {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
 }
+fn local_metadata_header_job(job: &ThumbJob) -> bool {
+    job.bucket == 0 && job.decode_bucket == 0 && job.region.is_none()
+        && job.priority < 4 && job.file.kind == MediaKind::Image
+        && (!media_browser::media_path::virtual_hint(&job.file.path) || job.priority <= 1)
+}
 fn prune_cache_cancelled(
     cache: &Path,
     budget: u64,
@@ -1611,12 +1648,49 @@ mod tests {
         assert!(replaced.get_pixel(0, 0)[1] > 200);
     }
     #[test]
+    fn geometry_header_reuse_requires_the_same_file_version() {
+        let root = fixture();
+        let path = root.join("versioned-geometry.png");
+        image::RgbaImage::new(300, 700).save(&path).unwrap();
+        let mut geometry = job(std::fs::canonicalize(&path).unwrap());
+        geometry.bucket = 0; geometry.decode_bucket = 0;
+        let state = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        let cache = root.join("geometry-reuse-cache");
+        decode_job(&geometry, &cache, &state).unwrap();
+        let mut pixels = geometry.clone(); pixels.bucket = 256;
+        let first = decode_job(&pixels, &cache, &state).unwrap();
+        assert_eq!((first.meta.width, first.meta.height), (300, 700));
+        assert_eq!(state.0.lock().unwrap().stats.geometry_header_reuses, 1);
+        image::RgbaImage::new(900, 100).save(&path).unwrap();
+        assert!(decode_job(&pixels, &cache, &state).is_err());
+        pixels.file.fingerprint = fingerprint(&path).unwrap();
+        let second = decode_job(&pixels, &cache, &state).unwrap();
+        assert_eq!((second.meta.width, second.meta.height), (900, 100));
+        assert_eq!(state.0.lock().unwrap().stats.geometry_header_reuses, 1);
+    }
+    #[test]
     fn dimensions_only_job_does_not_decode_or_cache_pixels() {
         let root = fixture();
         let path = root.join("geometry.png");
         image::RgbaImage::new(300, 700).save(&path).unwrap();
-        let mut job = job(path);
+        let mut job = job(std::fs::canonicalize(path).unwrap());
         job.bucket = 0;
+        job.decode_bucket = 0;
+        assert!(local_metadata_header_job(&job));
+        let mut other = job.clone();
+        other.bucket = 256;
+        assert!(!local_metadata_header_job(&other));
+        other = job.clone(); other.priority = 4;
+        assert!(!local_metadata_header_job(&other));
+        other = job.clone(); other.file.kind = MediaKind::Video;
+        assert!(!local_metadata_header_job(&other));
+        #[cfg(windows)] {
+            other = job.clone(); other.file.path = PathBuf::from(r"\\server\share\image.png");
+            other.priority = 1;
+            assert!(local_metadata_header_job(&other));
+            other.priority = 3;
+            assert!(!local_metadata_header_job(&other));
+        }
         let state = Arc::new((Mutex::new(State::default()), Condvar::new()));
         let result = decode_job(&job, &root.join("cache"), &state).unwrap();
         assert_eq!(result.image.as_raw().len(), 0);

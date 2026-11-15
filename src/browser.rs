@@ -5,6 +5,16 @@ mod animation_smoke;
 mod components;
 #[path = "browser_controls.rs"]
 mod controls;
+#[path = "browser_gestures.rs"]
+mod gestures;
+#[path = "browser_gesture_smoke.rs"]
+mod gesture_smoke;
+#[path = "browser_daily_smoke.rs"]
+mod daily_smoke;
+#[path = "browser_video_switch_smoke.rs"]
+mod video_switch_smoke;
+#[path = "browser_transport_smoke.rs"]
+mod transport_smoke;
 #[path = "browser_design_smoke.rs"]
 mod design_smoke;
 #[path = "browser_detail_smoke.rs"]
@@ -253,11 +263,13 @@ struct Config {
     video_end_action: VideoEndAction,
     settings: ViewSettings,
     shortcuts: media_browser::shortcuts::DetailShortcuts,
+    gestures: gestures::GesturePreferences,
     target_width: f32,
     pinned: bool,
     last_root: Option<PathBuf>,
     volume: f32,
     muted: bool,
+    playback_speed: f64,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -271,17 +283,26 @@ impl Default for Config {
             subtitles: Default::default(),
             video_end_action: VideoEndAction::default(),
             shortcuts: Default::default(),
+            gestures: Default::default(),
             settings: ViewSettings::default(),
             target_width: 260.,
             pinned: false,
             last_root: None,
             volume: 70.,
             muted: false,
+            playback_speed: 1.,
         }
     }
 }
 
 pub struct Browser {
+    gesture_smoke: Option<gesture_smoke::GestureSmoke>,
+    gesture_state: gestures::GestureState,
+    native_chrome: crate::platform::NativeWindowMetrics,
+    volume_regions: Vec<Rect>,
+    daily_smoke: Option<daily_smoke::DailySmoke>,
+    video_switch_smoke: Option<video_switch_smoke::VideoSwitchSmoke>,
+    transport_smoke: Option<transport_smoke::TransportSmoke>,
     loading: loading_ui::LoadingState,
     loading_smoke: Option<loading_smoke::LoadingSmoke>,
     auto_fold_empty: bool,
@@ -334,6 +355,7 @@ pub struct Browser {
     presentation: presentation_ui::Presentation,
     edit_smoke: Option<edit_smoke::EditSmoke>,
     shortcuts: media_browser::shortcuts::DetailShortcuts,
+    gestures: gestures::GesturePreferences,
     rotation: Option<rotate_ui::RotationOperation>,
     rotation_ids: HashSet<MediaId>,
     rotation_message: Option<String>,
@@ -378,11 +400,13 @@ pub struct Browser {
     restore_flight: bool,
     volume: f32,
     muted: bool,
+    playback_speed: f64,
     hover_candidate: Option<(MediaId, Instant)>,
     preview_active: Option<MediaId>,
     preview_idle: Option<Instant>,
     hovered_video: Option<MediaId>,
     video_region: Option<(MediaId, Rect)>,
+    video_retry_button: Option<(MediaId, Rect)>,
     image_region: Option<Rect>,
     video_exclusion: Option<Rect>,
     routed_zoom: f32,
@@ -433,6 +457,7 @@ pub struct Browser {
     selection_anchor: Option<MediaId>,
     preview_controls_rect: Option<Rect>,
     preview_seek_rect: Option<Rect>,
+    preview_volume_rect: Option<Rect>,
     preview_size_rect: Option<Rect>,
     status: String,
     scroll_y: f32,
@@ -595,6 +620,9 @@ impl Browser {
         crate::startup_trace::mark("browser_workers_started");
         Self {
             features: features::Features::new(&data_dir),
+            daily_smoke: argument("--daily-smoke").map(|p| daily_smoke::DailySmoke::new(PathBuf::from(p), args.iter().any(|s|s=="--daily-restart"), args.iter().any(|s|s=="--daily-scan-exit"))),
+            video_switch_smoke: argument("--video-switch-smoke").map(|p| video_switch_smoke::VideoSwitchSmoke::new(PathBuf::from(p), argument("--switch-sources").map(PathBuf::from))),
+            transport_smoke: argument("--transport-smoke").map(|p| transport_smoke::TransportSmoke::new(PathBuf::from(p),args.iter().any(|a|a=="--transport-restart"))),
             features_smoke: argument("--features-smoke")
                 .map(|p| features_smoke::FeaturesSmoke::new(PathBuf::from(p))),
             language: config.language,
@@ -616,6 +644,11 @@ impl Browser {
                     })
                 }),
             shortcuts: config.shortcuts,
+            gestures: config.gestures,
+            gesture_smoke: argument("--gesture-smoke").map(PathBuf::from).map(gesture_smoke::GestureSmoke::new),
+            gesture_state: Default::default(),
+            native_chrome: crate::platform::NativeWindowMetrics::new(cc),
+            volume_regions: Vec::new(),
             rotation: None,
             rotation_ids: HashSet::new(),
             rotation_message: None,
@@ -696,6 +729,7 @@ impl Browser {
                 70.
             },
             muted: config.muted,
+            playback_speed: media_browser::shortcuts::normalized_speed(config.playback_speed),
             video_prefetch: Default::default(),
             subtitles: {
                 let mut s = config.subtitles;
@@ -709,6 +743,7 @@ impl Browser {
             preview_idle: None,
             hovered_video: None,
             video_region: None,
+            video_retry_button: None,
             image_region: None,
             video_exclusion: None,
             routed_zoom: 0.,
@@ -789,6 +824,7 @@ impl Browser {
             selection_anchor: None,
             preview_controls_rect: None,
             preview_seek_rect: None,
+            preview_volume_rect: None,
             preview_size_rect: None,
             root_text: initial_root
                 .as_ref()
@@ -1014,6 +1050,7 @@ impl Browser {
         if let Some(snapshot) = &self.snapshot {
             self.revision += 1;
             self.preparer.submit(PrepareRequest {
+                tree: self.sidebar.clone(),
                 revision: self.revision,
                 snapshot: {
                     if self.features.only_favorites {
@@ -1150,6 +1187,8 @@ impl Browser {
                         self.watch_source_root = Some(tree.root.clone());
                     }
                     self.sidebar = Some(tree);
+                    self.prepare_dirty = true;
+                    self.prepare_after = Instant::now();
                 }
                 LibraryEvent::Snapshot(snapshot) if snapshot.generation == self.generation => {
                     if self.visit_pending {
@@ -1538,10 +1577,6 @@ impl Browser {
         if self.trash_releasing() || self.trash_blocks_media(id) || self.rotation.is_some() {
             return;
         }
-        if !self.prepared.as_ref().is_some_and(|p| p.lookup.get(&id)
-            .is_some_and(|i| p.snapshot.files[*i].file.kind == MediaKind::Video)) {
-            self.exit_video_fullscreen();
-        }
         if self.detail.is_none() {
             self.begin_media_motion(id, false);
         } else {
@@ -1660,18 +1695,40 @@ impl Browser {
         }
     }
     fn paint_video(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        if let Some((_, error)) = self
-            .player_media
-            .and_then(|id| self.playback_errors.get(&id))
-        {
+        let displayed_id = self.video_region.map(|(id, _)| id).or(self.player_media);
+        let error = displayed_id.and_then(|id| self.playback_errors.get(&id)
+            .map(|(_, error)| (id, error.clone())));
+        if let Some((id, error)) = error {
             ui.painter().rect_filled(rect, 0., Color32::BLACK);
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                error,
-                egui::FontId::proportional(16.),
-                modern_ui::DANGER,
-            );
+            let width = (rect.width() - 32.).clamp(40., 560.);
+            let panel = Rect::from_min_size(egui::pos2(rect.center().x - width * 0.5,
+                (rect.center().y - 66.).max(rect.top())), egui::vec2(width, 260.));
+            let mut error_ui = ui.new_child(egui::UiBuilder::new().id_salt(("video-error", id))
+                .max_rect(panel).layout(egui::Layout::top_down(egui::Align::Center)));
+            error_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+            error_ui.spacing_mut().item_spacing.y = 10.;
+            error_ui.label(egui::RichText::new(media_browser::ui_text!(msg_981ed5de50ac))
+                .size(20.).color(modern_ui::DANGER));
+            let hint = if self.player.is_none() { media_browser::ui_text!(video_player_start_hint) }
+                else { media_browser::ui_text!(video_play_failed_hint) };
+            error_ui.add(egui::Label::new(egui::RichText::new(hint).color(modern_ui::MUTED)).wrap());
+            let retry = error_ui.add_sized(egui::vec2(112., 28.),
+                egui::Button::new(media_browser::ui_text!(msg_b8784c8dd563)));
+            error_ui.collapsing(media_browser::ui_text!(video_error_details), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(error).small().color(modern_ui::MUTED)).wrap());
+            });
+            self.control_regions.push(error_ui.min_rect().intersect(rect));
+            self.control_regions.push(retry.rect);
+            self.control_focused |= retry.has_focus();
+            self.video_retry_button = Some((id, retry.rect));
+            if retry.clicked() {
+                let record = self.prepared.as_ref().and_then(|p|p.lookup.get(&id)
+                    .map(|index|p.snapshot.files[*index].clone()));
+                if let Some(record) = record {
+                    let detail = self.detail.as_ref().is_some_and(|v|v.id == id);
+                    if let Err(error) = self.activate_video(&record, detail) { self.status = error; }
+                }
+            }
             return;
         }
         if let Some(player) = self.player.clone() {
@@ -1715,36 +1772,23 @@ impl Browser {
                 })),
             });
             if loading {
-                let badge = Rect::from_center_size(rect.center(), egui::vec2(128., 30.));
-                ui.painter().rect_filled(badge, 5., Color32::from_black_alpha(160));
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    media_browser::ui_text!(msg_13e5048c59b9),
-                    egui::FontId::proportional(15.),
-                    Color32::GRAY,
-                );
+                let bounds=rect.intersect(ui.clip_rect());
+                if bounds.width()>100. && bounds.height()>60. {
+                    let badge=modern_ui::paint_notice(&ui.painter().with_clip_rect(bounds),bounds,bounds.center(),egui::Align2::CENTER_CENTER,media_browser::ui_text!(msg_13e5048c59b9),icons::Glyph::Refresh);
+                    let spinner=Rect::from_center_size(egui::pos2(badge.left()+22.,badge.center().y),egui::vec2(18.,18.));
+                    egui::Spinner::new().size(16.).color(modern_ui::PRIMARY).paint_at(ui,spinner);
+                }
             }
-            if let Some((id, text, since)) = &self.seek_notice {
+            if let Some((id, text, since)) = &self.seek_notice
+                && self.pending_trash.is_none() && self.pending_folders.is_none() {
                 if Some(*id) == self.player_media && since.elapsed() < Duration::from_millis(1200) {
                     let visible = rect.intersect(ui.clip_rect());
                     if visible.width() < 40. || visible.height() < 46. {
                         return;
                     }
-                    let width = (visible.width() - 16.).clamp(16., 324.);
-                    let toast = Rect::from_min_size(
-                        visible.right_top() + egui::vec2(-width - 8., 8.),
-                        egui::vec2(width, 30.),
-                    );
                     let painter = ui.painter().with_clip_rect(visible);
-                    painter.rect_filled(toast, 5., Color32::from_black_alpha(210));
-                    painter.text(
-                        toast.center(),
-                        egui::Align2::CENTER_CENTER,
-                        text,
-                        egui::FontId::proportional(13.),
-                        Color32::WHITE,
-                    );
+                    modern_ui::paint_notice(&painter,visible,visible.right_top()+egui::vec2(-12.,12.),egui::Align2::RIGHT_TOP,text,
+                        if text.contains('%') {icons::Glyph::Volume} else {icons::Glyph::Right});
                     ui.ctx().request_repaint_after(
                         Duration::from_millis(1200).saturating_sub(since.elapsed()),
                     );
@@ -1764,6 +1808,7 @@ impl Browser {
             || (self.automatic_collapsed.contains(path) && !self.tree_auto_expanded.contains(path))
     }
     fn sidebar_contents(&mut self, ui: &mut egui::Ui) {
+        if let Some(smoke) = self.design_smoke.as_mut() { smoke.tree_regions.clear(); }
         self.places_sidebar(ui);
         ui.add_space(4.);
         ui.horizontal(|ui| {
@@ -1796,32 +1841,31 @@ impl Browser {
             });
         });
         ui.add_space(4.);
-        let Some(snapshot) = self.sidebar.clone() else {
+        let Some(prepared) = self.prepared.clone() else {
             ui.weak(media_browser::ui_text!(msg_e2882bdbe7bc));
             return;
         };
-        let parents: HashSet<_> = snapshot
-            .directories
-            .iter()
-            .filter_map(|d| d.parent.clone())
-            .collect();
-        let mut direct: HashMap<PathBuf, u64> = HashMap::new();
-        for d in &snapshot.directories {
-            if let Some(parent) = &d.parent {
-                *direct.entry(parent.clone()).or_default() += 1;
-            }
+        let tree = prepared.tree.clone();
+        let snapshot = &tree.snapshot;
+        let direct = &tree.children;
+        let current = self.folder_location_anchor.clone().or_else(|| self.sticky_paths.last().cloned()).or_else(|| self.watch_root.clone());
+        if let Some(path) = &self.watch_root {
+            ui.add(egui::Label::new(egui::RichText::new(display_path(path)).size(11.).color(modern_ui::MUTED))
+                .truncate()).on_hover_text(display_path(path));
         }
+        ui.add_space(6.);
         let stale = snapshot.generation != self.generation;
         egui::ScrollArea::vertical()
             .id_salt("glimpse-directory-tree")
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.;
-                for dir in &snapshot.directories {
+                for &index in &tree.order {
+                    let dir = &snapshot.directories[index];
                     if dir
                         .path
                         .ancestors()
                         .skip(1)
-                        .any(|p| self.tree_folder_collapsed(p))
+                        .any(|p| self.tree_folder_collapsed(p) && !current.as_ref().is_some_and(|c| c.starts_with(p)))
                     {
                         continue;
                     }
@@ -1830,53 +1874,52 @@ impl Browser {
                         .strip_prefix(&snapshot.root)
                         .map(|p| p.components().count())
                         .unwrap_or(0);
-                    let indent = media_browser::layout::tree_indent(depth, ui.available_width());
+                    let indent = (depth as f32 * 16.).min((ui.available_width() - 110.).max(0.));
                     let (row, hover) = ui.allocate_exact_size(
                         egui::vec2(
                             ui.available_width(),
                             if self.workspace.appearance.compact {
-                                35.
-                            } else {
                                 40.
+                            } else {
+                                46.
                             },
                         ),
                         egui::Sense::hover(),
                     );
-                    let chosen = self
-                        .folder_location_anchor
-                        .as_ref()
-                        .or(self.watch_root.as_ref())
-                        == Some(&dir.path);
+                    let chosen = current.as_ref() == Some(&dir.path);
                     if chosen || hover.hovered() {
                         ui.painter().rect_filled(
                             row,
                             6.,
                             if chosen {
-                                Color32::from_rgb(44, 40, 54)
+                                ui.visuals().selection.bg_fill
                             } else {
                                 modern_ui::SURFACE
                             },
                         );
                     }
+                    if chosen {
+                        ui.painter().rect_filled(Rect::from_min_size(row.min + egui::vec2(0., 8.), egui::vec2(3., row.height()-16.)), 2., ui.visuals().selection.stroke.color);
+                    }
                     for level in 0..depth {
-                        let x = row.left() + 6. + level as f32 * 8.;
+                        let x = row.left() + 8. + (level as f32 * 16.).min(indent);
                         ui.painter().line_segment(
                             [egui::pos2(x, row.top()), egui::pos2(x, row.bottom())],
-                            egui::Stroke::new(1., Color32::from_gray(48)),
+                            egui::Stroke::new(modern_ui::STROKE, modern_ui::BORDER),
                         );
                     }
                     let toggle = Rect::from_min_size(
                         row.min + egui::vec2(indent, 0.),
                         egui::vec2(20., row.height()),
                     );
-                    if parents.contains(&dir.path) {
+                    if direct.contains_key(&dir.path) {
                         icons::paint(
                             ui.painter(),
                             Rect::from_center_size(
-                                toggle.center() - egui::vec2(0., 8.),
+                                egui::pos2(toggle.center().x, row.top() + 13.),
                                 egui::vec2(16., 16.),
                             ),
-                            if self.tree_folder_collapsed(&dir.path) {
+                            if self.tree_folder_collapsed(&dir.path) && !current.as_ref().is_some_and(|c| c.starts_with(&dir.path)) {
                                 icons::Glyph::Right
                             } else {
                                 icons::Glyph::Down
@@ -1901,6 +1944,7 @@ impl Browser {
                         }
                     }
                     let hit = Rect::from_min_max(toggle.right_top(), row.right_bottom());
+                    if let Some(smoke) = self.design_smoke.as_mut() { smoke.tree_regions.insert(dir.path.clone(), hit); }
                     let response = ui.interact(
                         hit,
                         ui.scope_id().with(("tree-row", &dir.path)),
@@ -1920,7 +1964,7 @@ impl Browser {
                         .unwrap_or(dir.path.as_os_str())
                         .to_string_lossy();
                     let galley =
-                        egui::WidgetText::from(egui::RichText::new(name.as_ref()).size(12.).color(
+                        egui::WidgetText::from(egui::RichText::new(name.as_ref()).size(13.).color(
                             if chosen {
                                 Color32::from_gray(239)
                             } else {
@@ -1958,23 +2002,21 @@ impl Browser {
                         egui::TextStyle::Small,
                     );
                     ui.painter()
-                        .galley(hit.min + egui::vec2(2., 25.), counts, modern_ui::MUTED);
+                        .galley(hit.min + egui::vec2(2., 26.), counts, modern_ui::MUTED);
                     if response.clicked() {
-                        self.locate_folder(&dir.path);
+                        self.activate_tree_folder(&dir.path);
                     }
                     if response.secondary_clicked() && !self.selected_folders.contains(&dir.path) {
                         self.selected_folders.clear();
                         self.selected_folders.insert(dir.path.clone());
                     }
-                    response.clone().on_hover_text(media_browser::ui_format!(
-                        msg_267ef9791aaf,
-                        display_path(&dir.path),
-                        dir.direct.images,
-                        dir.direct.videos,
-                        direct.get(&dir.path).copied().unwrap_or(0),
-                        dir.recursive.images,
-                        dir.recursive.videos
-                    ));
+                    response.clone().on_hover_ui(|ui| {
+                        ui.set_max_width(340.);
+                        ui.label(media_browser::ui_format!(
+                            msg_267ef9791aaf, display_path(&dir.path), dir.direct.images,
+                            dir.direct.videos, direct.get(&dir.path).copied().unwrap_or(0),
+                            dir.recursive.images, dir.recursive.videos));
+                    });
                     response.context_menu(|ui| self.folder_menu(ui, &dir.path));
                 }
             });
@@ -2019,7 +2061,8 @@ impl Browser {
         self.sticky_toggle_regions.clear();
         self.sticky_jump_button = None;
         self.sticky_jump_target = None;
-        let output = show_media_scroll(ui, self.watch_epoch, offset, |ui, viewport| {
+        let gesture_drag=self.gestures.enabled && self.selection.is_empty() && self.selected_folders.is_empty();
+        let output = show_media_scroll_with_gestures(ui, self.watch_epoch, offset, gesture_drag, |ui, viewport| {
             ui.set_min_height(prepared.layout.height);
             ui.set_min_width(width);
             let origin = ui.min_rect().min;
@@ -2072,6 +2115,9 @@ impl Browser {
                     })
                 },
             ) {
+                if priority >= 4 && media_browser::media_path::virtual_hint(&prepared.snapshot.root) {
+                    continue;
+                }
                 if let Some(index) = prepared.lookup.get(&id) {
                     let pixels_first = self
                         .benchmark
@@ -2297,6 +2343,8 @@ impl Browser {
                     ui.scope_id().with(("check", card.id)),
                     egui::Sense::click_and_drag(),
                 );
+                self.control_regions.push(check);
+                self.control_regions.push(features::favorite_rect(rect));
                 self.drag_select_card(ui, card.id, rect, &checkbox, &response);
                 if selected || response.hovered() || checkbox.hovered() || checkbox.has_focus() {
                     modern_ui::selection_mark(
@@ -2351,7 +2399,7 @@ impl Browser {
                     self.selection_anchor = Some(card.id);
                 }
                 response.context_menu(|ui| self.media_menu(ui, record));
-                response.on_hover_text(record.file.path.display().to_string());
+                response.on_hover_text(display_path(&record.file.path));
             }
         });
         self.scroll_y = output.state.clamped_offset().y;
@@ -2604,6 +2652,9 @@ impl eframe::App for Browser {
         if let Some(smoke) = &mut self.features_smoke {
             smoke.inject(raw);
         }
+        if let Some(smoke) = &mut self.daily_smoke {smoke.inject(raw);}
+        if let Some(smoke) = &mut self.video_switch_smoke {smoke.inject(raw);}
+        if let Some(smoke) = &mut self.transport_smoke {smoke.inject(raw);}
         if let Some(smoke) = &mut self.design_smoke {
             smoke.inject(raw);
         }
@@ -2641,6 +2692,7 @@ impl eframe::App for Browser {
                 }
             }
         }
+        if let Some(smoke)=&mut self.gesture_smoke {smoke.inject(raw);}
         self.raw_controls(ctx, raw);
     }
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2656,6 +2708,7 @@ impl eframe::App for Browser {
         self.visible_videos.clear();
         self.preview_controls_rect = None;
         self.preview_seek_rect = None;
+        self.preview_volume_rect = None;
         self.list_animation_requests.clear();
         let list_visible = self.detail.is_none()
             && !self.trash_releasing()
@@ -2672,6 +2725,8 @@ impl eframe::App for Browser {
         self.animation.tick(&ctx);
         self.control_focused = false;
         self.control_regions.clear();
+        self.volume_regions.clear();
+        self.video_retry_button = None;
         self.hovered_video = None;
         self.video_region = None;
         self.video_exclusion = None;
@@ -2683,7 +2738,7 @@ impl eframe::App for Browser {
             if self.fullscreen {
                 // Apply after window creation as well: initial inner-size restoration can
                 // otherwise leave a fullscreen request at the normal window dimensions.
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                self.apply_fullscreen(true);
             }
             if self.first_ui_report.is_some() {
                 self.first_ui_ms = Some(self.started.elapsed().as_millis());
@@ -2738,7 +2793,7 @@ impl eframe::App for Browser {
         let sidebar_was_pinned = self.pinned;
         if sidebar_was_pinned {
             egui::Panel::left("directory")
-                .exact_size(220.)
+                .exact_size(280.)
                 .show(ui, |ui| self.sidebar_contents(ui));
         }
         egui::CentralPanel::default().show(ui, |ui| self.list(ui, &mut jobs));
@@ -2789,7 +2844,7 @@ impl eframe::App for Browser {
                     }
                 }
                 let available_height = (screen.bottom() - anchor.y - 28.).max(40.);
-                let width = 220_f32.min((screen.width() - 24.).max(40.));
+                let width = 280_f32.min((screen.width() - 24.).max(40.));
                 let area = egui::Area::new(egui::Id::unique("directory-overlay"))
                     .order(egui::Order::Foreground)
                     .fixed_pos(anchor)
@@ -2828,6 +2883,8 @@ impl eframe::App for Browser {
         self.trash_ui(&ctx);
         self.rotation_dialog(&ctx);
         self.workspace_ui(&ctx);
+        self.gesture_tick(&ctx);
+        if let Some(mut smoke)=self.gesture_smoke.take() {smoke.tick(self,&ctx);self.gesture_smoke=Some(smoke);}
         let list_visible = self.detail.is_none()
             && !self.trash_releasing()
             && self.rotation.is_none()
@@ -2938,6 +2995,18 @@ impl eframe::App for Browser {
             self.features_smoke = Some(smoke);
         }
         self.smoke(&ctx);
+        if let Some(mut smoke) = self.daily_smoke.take() {
+            smoke.tick(self, &ctx);
+            self.daily_smoke = Some(smoke);
+        }
+        if let Some(mut smoke) = self.video_switch_smoke.take() {
+            smoke.tick(self, &ctx);
+            self.video_switch_smoke = Some(smoke);
+        }
+        if let Some(mut smoke) = self.transport_smoke.take() {
+            smoke.tick(self, &ctx);
+            self.transport_smoke = Some(smoke);
+        }
         if let Some(mut smoke) = self.folder_smoke.take() {
             smoke.tick(self, &ctx);
             self.folder_smoke = Some(smoke);
@@ -3042,12 +3111,16 @@ impl eframe::App for Browser {
             subtitles: self.subtitles.clone(),
             video_end_action: self.video_end_action,
             shortcuts: self.shortcuts.clone(),
+            gestures: self.gestures.clone(),
             settings: self.settings.clone(),
             target_width: self.target_width,
             pinned: self.pinned,
-            last_root: self.snapshot.as_ref().map(|s| s.root.clone()),
+            // Navigation clears the old snapshot before the new scan completes.
+            // Persist the requested view as well when quitting in that interval.
+            last_root: self.watch_root.clone().or_else(|| self.snapshot.as_ref().map(|s| s.root.clone())),
             volume: self.volume,
             muted: self.muted,
+            playback_speed: self.playback_speed,
         };
         if let Ok(data) = serde_json::to_vec_pretty(&config) {
             let _ = std::fs::create_dir_all(&self.data_dir);
@@ -3089,6 +3162,9 @@ fn show_media_scroll<R>(
     offset: Option<f32>,
     body: impl FnOnce(&mut egui::Ui, Rect) -> R,
 ) -> egui::scroll_area::ScrollAreaOutput<R> {
+    show_media_scroll_with_gestures(ui, epoch, offset, false, body)
+}
+fn show_media_scroll_with_gestures<R>(ui: &mut egui::Ui, epoch: u64, offset: Option<f32>, gestures: bool, body: impl FnOnce(&mut egui::Ui, Rect) -> R) -> egui::scroll_area::ScrollAreaOutput<R> {
     let old_scroll = ui.spacing().scroll;
     ui.spacing_mut().scroll.floating = false;
     ui.spacing_mut().scroll.bar_width = 14.;
@@ -3097,6 +3173,7 @@ fn show_media_scroll<R>(
     ui.spacing_mut().scroll.handle_min_length = 44.;
     ui.spacing_mut().scroll.foreground_color = true;
     let mut area = media_scroll_area(epoch);
+    if gestures {area=area.scroll_source(egui::scroll_area::ScrollSource {drag:egui::scroll_area::DragScroll::Never,..Default::default()});}
     if let Some(offset) = offset {
         // egui integrates against the previous frame's bounds before measuring
         // this frame's content. A restored position in newly grown content must
@@ -3503,5 +3580,15 @@ fn default_data_dir() -> PathBuf {
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
             .join("Library/Application Support/LargeScreenMediaBrowser")
+    }
+}
+
+#[cfg(test)]
+mod display_path_tests {
+    use super::*;
+    #[test] fn extended_drive_and_unc_prefixes_are_display_only() {
+        assert_eq!(display_path(Path::new(r"\\?\G:\G\下载\clip.mp4")),r"G:\G\下载\clip.mp4");
+        assert_eq!(display_path(Path::new(r"\\?\UNC\nas\media\clip.mp4")),r"\\nas\media\clip.mp4");
+        assert_eq!(display_path(Path::new(r"G:\normal\clip.mp4")),r"G:\normal\clip.mp4");
     }
 }

@@ -48,7 +48,7 @@ impl Browser {
     }
     pub(super) fn trash_diagnostic_for_smoke(&self) -> serde_json::Value {
         serde_json::json!({
-            "pending":self.pending_trash.as_ref().map(|p|serde_json::json!({"requests":p.requests.len(),"remaining_ms":p.deadline.saturating_duration_since(Instant::now()).as_millis(),"age_ms":p.created.elapsed().as_millis()})),
+            "pending":self.pending_trash.as_ref().map(|p|serde_json::json!({"requests":p.requests.len(),"paths":p.requests.iter().map(|r|&r.path).collect::<Vec<_>>(),"root":p.prepared.snapshot.root,"remaining_ms":p.deadline.saturating_duration_since(Instant::now()).as_millis(),"age_ms":p.created.elapsed().as_millis()})),
             "operation":self.trash_operation.as_ref().map(|op|serde_json::json!({
                 "batch":op.batch,"submitted":op.submitted,"requests":op.requests.len(),
                 "results":op.results.len(),"age_ms":op.started.elapsed().as_millis(),
@@ -414,11 +414,11 @@ impl Browser {
                     modern_ui::toast_frame(ui.style()).show(ui,|ui| {
                         ui.horizontal(|ui| {
                             ui.label(media_browser::ui_format!(msg_media_delete_undo,count=pending.requests.len(),seconds=seconds));
-                            let button=ui.button(media_browser::ui_text!(msg_6b5819895525));
+                            let button=modern_ui::notice_undo(ui);
                             self.trash_undo_button=Some(button.rect);self.control_focused |= button.has_focus();
                             undo=button.clicked();
                         });
-                        ui.small(media_browser::ui_text!(msg_a5ca50de174e));
+                        ui.response().on_hover_text(media_browser::ui_text!(msg_a5ca50de174e));
                     });
                 });
             self.trash_undo_panel=Some(panel.response.rect);
@@ -483,6 +483,7 @@ impl Browser {
                 media_browser::ui_text!(msg_6ae8b8b2306a)
             })
             .id(egui::Id::unique("delete-failures"))
+            .frame(modern_ui::dialog_frame(&ctx.style_of(egui::Theme::Dark)))
             .open(&mut open)
             .default_width(600.)
             .show(ctx, |ui| {

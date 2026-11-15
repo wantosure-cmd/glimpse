@@ -33,22 +33,31 @@ expected=[['','folder1','folder2','folder2/nested3','folder2/nested10','folder10
           ['','folder10','folder1','folder2','folder2/nested3','folder2/nested10'],
           ['','folder2','folder2/nested10','folder2/nested3','folder1','folder10'],
           ['','folder2','folder2/nested3','folder2/nested10','folder10','folder1'],
-          ['','folder1','folder10','folder2','folder2/nested10','folder2/nested3']]
-assert len(raw['rows'])==6,raw
+          ['','folder1','folder10','folder2','folder2/nested10','folder2/nested3'],
+          ['','folder2','folder2/nested10','folder2/nested3','folder1','folder10']]
+assert len(raw['rows'])==7,raw
 for i,row in enumerate(raw['rows']):
     assert row['groups']==expected[i],row
+    assert row['tree_order']==expected[i],row
     assert row['headers']==expected[i],row
     files=[]
     for folder in expected[i]:
         children=[n for n in spec if str(Path(n).parent).replace('\\','/')==folder]
-        key=lambda n: int(Path(n).stem) if row['sort']=='Name' else ((media/n).stat().st_mtime_ns if row['sort']=='Modified' else spec[n])
+        key=lambda n: int(Path(n).stem) if row['sort'] in ('Name','Folder') else ((media/n).stat().st_mtime_ns if row['sort']=='Modified' else spec[n])
         files.extend(sorted(children,key=key,reverse=row['descending']))
     assert row['sequence']==files,(row,files)
     stats={d['path']:d for d in row['directories']}
     assert stats['folder2']['bytes']==15000 and stats['']['bytes']==65000,stats
     assert all(stats[n]['modified_ns']==t for n,t in before['folder_modified'].items()),stats
+assert len(raw['sidebar_rows'])==3,raw
+assert [r['depth'] for r in raw['sidebar_rows']]==[2,1,0],raw
+config=json.loads((task/'data/settings.json').read_text(encoding='utf8'))
+assert config['settings']['sort']=='Folder' and config['settings']['descending'] is False
+restarted=subprocess.run([str(exe),'--quit-after','2','--open',str(media),'--data-dir',str(task/'data'),'--instance-scope',task.name+'-restart'],cwd=work,capture_output=True,timeout=20)
+assert restarted.returncode==0,restarted.stderr.decode('utf8',errors='replace')
+assert json.loads((task/'data/settings.json').read_text(encoding='utf8'))['settings']['sort']=='Folder'
 assert before==identity(),'Fixture changed'
-result={'checks_pass':True,'cases':6,'all_files_and_folder_times_unchanged':True,
+result={'checks_pass':True,'cases':7,'sidebar_navigation_pass':True,'sidebar_depths':[2,1,0],'settings_restart_pass':True,'all_files_and_folder_times_unchanged':True,
         'scope':raw['scope'],'exe_sha256':hashlib.sha256(exe.read_bytes()).hexdigest(),
         'work':str(work),'raw':str(out),'fixture':str(media),'expected':expected}
 (ROOT/'artifacts'/(a.prefix+'-verification.json')).write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf8')

@@ -100,7 +100,7 @@ impl Browser {
         child.spacing_mut().interact_size = egui::vec2(18., 22.);
         ui.painter().rect_filled(
             rect,
-            4.,
+            modern_ui::CONTROL_RADIUS,
             if self.selected_folders.contains(&header.directory) {
                 ui.visuals().selection.bg_fill
             } else {
@@ -116,7 +116,9 @@ impl Browser {
         }
         child.add_space(indent + 4.);
         let mut selected = self.selected_folders.contains(&header.directory);
-        if icons::selection_checkbox(&mut child, &mut selected).changed() {
+        let check=icons::selection_checkbox(&mut child, &mut selected);
+        self.control_regions.push(check.rect);
+        if check.changed() {
             self.selection.clear();
             if selected {
                 self.selected_folders.insert(header.directory.clone());
@@ -129,7 +131,7 @@ impl Browser {
         self.folder_toggle_regions
             .insert(header.directory.clone(), toggle);
         if toggle_response.hovered() {
-            child.painter().rect_filled(toggle, 4., modern_ui::RAISED);
+            child.painter().rect_filled(toggle, modern_ui::CONTROL_RADIUS, modern_ui::RAISED);
         }
         icons::paint(
             child.painter(),
@@ -348,6 +350,14 @@ impl Browser {
         self.prepare_dirty = true;
         self.prepare_after = Instant::now();
     }
+    pub(super) fn activate_tree_folder(&mut self, path: &Path) {
+        // Tree rows open real folders, including siblings outside the focused view.
+        if self.watch_root.as_deref() == Some(path) {
+            self.locate_folder(path);
+        } else {
+            self.navigate(path.to_owned(), true);
+        }
+    }
     pub(super) fn locate_folder(&mut self, path: &Path) {
         self.folder_location_anchor = Some(path.to_owned());
         let mut unfolded = false;
@@ -377,6 +387,9 @@ impl Browser {
         }
     }
     fn media_jump_target(&self, prepared: &Prepared) -> Option<PathBuf> {
+        self.gesture_folder_target(prepared, self.sticky_jump_up, false)
+    }
+    pub(super) fn gesture_folder_target(&self, prepared: &Prepared, up: bool, videos_only: bool) -> Option<PathBuf> {
         if self.prepare_dirty || prepared.revision != self.revision {
             return None;
         }
@@ -389,18 +402,19 @@ impl Browser {
             .rev()
             .find(|h| h.kind.is_none());
         let include = current.is_some_and(|h| {
-            self.folder_collapsed(&h.directory) || (self.sticky_jump_up && h.rect.y < limit - 1.)
+            self.folder_collapsed(&h.directory) || (up && h.rect.y < limit - 1.)
         });
         prepared
             .media_directories
-            .target(
+            .target_filtered(
                 current.map(|h| h.directory.as_path()),
-                self.sticky_jump_up,
+                up,
                 include,
+                videos_only,
             )
             .map(Path::to_owned)
     }
-    fn jump_to_media_folder(&mut self, path: &Path) {
+    pub(super) fn jump_to_media_folder(&mut self, path: &Path) {
         let root = self.prepared.as_ref().map(|p| p.snapshot.root.clone());
         let mut unfolded = false;
         for ancestor in path
@@ -745,11 +759,10 @@ impl Browser {
                             count = count,
                             seconds = seconds
                         ));
-                        undo = ui
-                            .button(media_browser::ui_text!(msg_6b5819895525))
+                        undo = modern_ui::notice_undo(ui)
                             .clicked();
                     });
-                    ui.small(media_browser::ui_text!(msg_a5ca50de174e));
+                    ui.response().on_hover_text(media_browser::ui_text!(msg_a5ca50de174e));
                 });
             });
         if undo {

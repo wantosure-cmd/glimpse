@@ -54,7 +54,20 @@ pub(super) fn favorite_rect(rect: Rect) -> Rect {
     )
 }
 impl Browser {
-    fn toggle_favorite(&mut self, path: &Path) {
+    pub(super) fn favorite_shortcut(&mut self) {
+        if self.features.cleanup_blocks_input() || self.features.favorites_error.is_some() {return;}
+        let Some(p)=&self.prepared else{return;};
+        let paths:Vec<_>=p.snapshot.files.iter().filter(|r| self.detail.as_ref().map_or_else(||self.selection.contains(&r.id),|v|v.id==r.id)).map(|r|r.file.path.clone()).collect();
+        if paths.is_empty(){return;}
+        let remove=paths.iter().all(|p|self.features.favorites.paths.contains(p));
+        let mut next=self.features.favorites.clone();
+        for path in paths {if remove {next.paths.remove(&path);}else {next.paths.insert(path);}}
+        match next.save(&self.data_dir.join("favorites.json")) {
+            Ok(())=>{self.features.favorites=next;if self.features.only_favorites {self.prepare_dirty=true;self.prepare_after=Instant::now();}},
+            Err(e)=>self.status=e,
+        }
+    }
+    pub(super) fn toggle_favorite(&mut self, path: &Path) {
         if self.features.cleanup.as_ref().is_some_and(|c| c.started) {
             return;
         }
@@ -276,7 +289,7 @@ impl Browser {
             return;
         }
         if check.drag_started()
-            || (card.drag_started() && !self.selection.is_empty() && self.selection.contains(&id))
+            || (card.drag_started() && !self.selection.is_empty())
         {
             self.features.dragging = true;
             self.features.drag_remove = false;
@@ -416,12 +429,10 @@ impl Browser {
         ));
     }
     pub(super) fn window_close_button(&mut self, ui: &mut egui::Ui) -> egui::Response {
-        let response = icons::window_button(
-            ui,
-            icons::Glyph::Close,
-            media_browser::ui_text!(msg_3fd47edce45b),
-        );
-        let base = response.rect;
+        let label = media_browser::ui_text!(msg_3fd47edce45b);
+        let (base, response) = ui.allocate_exact_size(
+            egui::Vec2::splat(modern_ui::ICON_BUTTON_SIZE), egui::Sense::click());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
         self.features.close_visual_rect = Some(base);
         let screen = ui.ctx().content_rect();
         let r = Rect::from_min_max(
@@ -456,16 +467,16 @@ impl Browser {
                 hit.on_hover_text(media_browser::ui_text!(msg_3fd47edce45b));
             }
         }
-        if corner_hovered {
-            icons::paint_window_control(ui, base, icons::Glyph::Close, true, response.has_focus());
-        }
+        // Paint once even when the keyboard focus and edge hover coincide.
+        icons::paint_window_control(ui, base, icons::Glyph::Close,
+            response.hovered() || corner_hovered, response.has_focus());
         if response.clicked() || corner_clicked {
             self.features.close_clicked = true;
         }
         if corner_clicked {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        response
+        response.on_hover_text(label)
     }
     pub(super) fn language_settings(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {

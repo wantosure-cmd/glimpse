@@ -19,6 +19,7 @@ pub enum SortField {
     Name,
     Modified,
     Size,
+    Folder,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ViewSettings {
@@ -164,7 +165,7 @@ pub fn build_with_caches(
             let mut keyed: Vec<_> = records
                 .into_iter()
                 .map(|record| {
-                    let name = (settings.sort == SortField::Name).then(|| {
+                    let name = (matches!(settings.sort,SortField::Name|SortField::Folder)).then(|| {
                         record
                             .file
                             .path
@@ -184,7 +185,7 @@ pub fn build_with_caches(
                 };
                 kind.then_with(|| {
                     let field = match settings.sort {
-                        SortField::Name => natural_cmp_folded(
+                        SortField::Name | SortField::Folder => natural_cmp_folded(
                             a.1.as_ref().unwrap().as_bytes(),
                             b.1.as_ref().unwrap().as_bytes(),
                         ),
@@ -198,7 +199,7 @@ pub fn build_with_caches(
                             a.0.file.fingerprint.bytes.cmp(&b.0.file.fingerprint.bytes)
                         }
                     };
-                    if settings.descending {
+                    if settings.descending && settings.sort!=SortField::Folder {
                         field.reverse()
                     } else {
                         field
@@ -215,7 +216,7 @@ pub fn build_with_caches(
                     std::cmp::Ordering::Equal
                 };
                 let field = match settings.sort {
-                    SortField::Name => natural_cmp(
+                    SortField::Name | SortField::Folder => natural_cmp(
                         &a.file
                             .path
                             .file_name()
@@ -234,7 +235,7 @@ pub fn build_with_caches(
                         .cmp(&b.file.fingerprint.modified_ns),
                     SortField::Size => a.file.fingerprint.bytes.cmp(&b.file.fingerprint.bytes),
                 };
-                kind.then(if settings.descending {
+                kind.then(if settings.descending && settings.sort!=SortField::Folder {
                     field.reverse()
                 } else {
                     field
@@ -273,21 +274,26 @@ pub fn build_with_caches(
 
 /// Sort siblings only; never reverse a parent and its descendants or split a subtree.
 /// Runs on the prepare worker using the scan/index snapshot, with no filesystem IO.
-fn directory_order(snapshot: &LibrarySnapshot, settings: &ViewSettings, paths: &[PathBuf]) -> Vec<usize> {
+pub fn directory_order(snapshot: &LibrarySnapshot, settings: &ViewSettings, paths: &[PathBuf]) -> Vec<usize> {
     let lookup: HashMap<_, _> = paths.iter().enumerate().map(|(i, p)| (p.as_path(), i)).collect();
     let parents: Vec<_> = paths.iter().map(|p| p.parent().and_then(|p| lookup.get(p).copied())).collect();
     let mut bytes = vec![0_u64; paths.len()];
     let mut modified = vec![None; paths.len()];
-    for file in &snapshot.files {
-        if let Some(&i) = lookup.get(file.file.parent.as_path()) {
-            bytes[i] = bytes[i].saturating_add(file.file.fingerprint.bytes);
+    // Name/time ordering needs no file-byte aggregation. Complete repository
+    // directory totals also make that fallback unnecessary for size sorting.
+    if settings.sort == SortField::Size && paths.iter().any(|path|
+        !snapshot.directories.iter().any(|dir| &dir.path == path)) {
+        for file in &snapshot.files {
+            if let Some(&i) = lookup.get(file.file.parent.as_path()) {
+                bytes[i] = bytes[i].saturating_add(file.file.fingerprint.bytes);
+            }
         }
-    }
-    let mut deepest: Vec<_> = (0..paths.len()).collect();
-    deepest.sort_by_key(|i| std::cmp::Reverse(paths[*i].components().count()));
-    for i in deepest {
-        if let Some(parent) = parents[i] {
-            bytes[parent] = bytes[parent].saturating_add(bytes[i]);
+        let mut deepest: Vec<_> = (0..paths.len()).collect();
+        deepest.sort_by_key(|i| std::cmp::Reverse(paths[*i].components().count()));
+        for i in deepest {
+            if let Some(parent) = parents[i] {
+                bytes[parent] = bytes[parent].saturating_add(bytes[i]);
+            }
         }
     }
     // Repository totals survive the only-favorites snapshot filter and count all media.
@@ -304,14 +310,14 @@ fn directory_order(snapshot: &LibrarySnapshot, settings: &ViewSettings, paths: &
         let field = match settings.sort {
             SortField::Name => name(),
             SortField::Size => bytes[*a].cmp(&bytes[*b]),
-            SortField::Modified => match (modified[*a], modified[*b]) {
-                (Some(a), Some(b)) => a.cmp(&b),
+            SortField::Modified | SortField::Folder => match (modified[*a], modified[*b]) {
+                (Some(a), Some(b)) => if settings.sort==SortField::Folder {b.cmp(&a)}else{a.cmp(&b)},
                 (Some(_), None) => return std::cmp::Ordering::Less,
                 (None, Some(_)) => return std::cmp::Ordering::Greater,
                 (None, None) => std::cmp::Ordering::Equal,
             },
         };
-        (if settings.descending { field.reverse() } else { field })
+        (if settings.descending && settings.sort!=SortField::Folder { field.reverse() } else { field })
             .then_with(name).then_with(|| identity[*a].cmp(&identity[*b]))
     };
     let mut children = vec![Vec::new(); paths.len()];
@@ -559,7 +565,7 @@ mod tests {
             source.files.push(record);
         }
         for filter in [MediaFilter::All, MediaFilter::Images, MediaFilter::Videos] {
-            for sort in [SortField::Name, SortField::Modified, SortField::Size] {
+            for sort in [SortField::Name, SortField::Modified, SortField::Size, SortField::Folder] {
                 for descending in [false, true] {
                     for type_groups in [false, true] {
                         let settings = ViewSettings {
@@ -651,6 +657,8 @@ mod tests {
         }
         let relative = |view: &MediaView| view.groups.iter().map(|g|g.directory.strip_prefix(&s.root).unwrap().to_string_lossy().replace('\\',"/")).collect::<Vec<_>>();
         for (sort,descending,expected) in [
+            (SortField::Folder,false,vec!["","folder2","folder2/nested10","folder2/nested3","folder1","folder10"]),
+            (SortField::Folder,true,vec!["","folder2","folder2/nested10","folder2/nested3","folder1","folder10"]),
             (SortField::Name,false,vec!["","folder1","folder2","folder2/nested3","folder2/nested10","folder10"]),
             (SortField::Name,true,vec!["","folder10","folder2","folder2/nested10","folder2/nested3","folder1"]),
             (SortField::Modified,false,vec!["","folder10","folder1","folder2","folder2/nested3","folder2/nested10"]),
@@ -666,6 +674,7 @@ mod tests {
                 let layout=crate::layout::MasonryLayout::build_with_gap(&s,&view,640.,160.,&HashSet::from([s.root.join("folder2")]),6.);
                 assert!(!layout.headers.iter().any(|h|h.directory.starts_with(s.root.join("folder2/nested10"))));
                 assert!(layout.headers.iter().any(|h|h.directory==s.root.join("folder1")));
+                if sort==SortField::Folder && filter==MediaFilter::All {assert_eq!(view.groups.iter().find(|g|g.directory==s.root.join("folder2")).unwrap().sections[0].items,vec![3,2]);}
                 if sort==SortField::Name && filter==MediaFilter::All {
                     assert_eq!(view.groups.iter().find(|g|g.directory==s.root.join("folder2")).unwrap().sections[0].items,
                         if descending {vec![2,3]} else {vec![3,2]});

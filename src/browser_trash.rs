@@ -414,11 +414,11 @@ impl Browser {
                     modern_ui::toast_frame(ui.style()).show(ui,|ui| {
                         ui.horizontal(|ui| {
                             ui.label(media_browser::ui_format!(msg_media_delete_undo,count=pending.requests.len(),seconds=seconds));
-                            let button=ui.button(media_browser::ui_text!(msg_6b5819895525));
+                            let button=modern_ui::notice_undo(ui);
                             self.trash_undo_button=Some(button.rect);self.control_focused |= button.has_focus();
                             undo=button.clicked();
                         });
-                        ui.small(media_browser::ui_text!(msg_a5ca50de174e));
+                        ui.response().on_hover_text(media_browser::ui_text!(msg_a5ca50de174e));
                     });
                 });
             self.trash_undo_panel=Some(panel.response.rect);
@@ -483,6 +483,7 @@ impl Browser {
                 media_browser::ui_text!(msg_6ae8b8b2306a)
             })
             .id(egui::Id::unique("delete-failures"))
+            .frame(modern_ui::dialog_frame(&ctx.style_of(egui::Theme::Dark)))
             .open(&mut open)
             .default_width(600.)
             .show(ctx, |ui| {

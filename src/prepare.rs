@@ -13,6 +13,7 @@ use std::{
 };
 
 pub struct PrepareRequest {
+    pub tree: Option<Arc<LibrarySnapshot>>,
     pub revision: u64,
     pub snapshot: Arc<LibrarySnapshot>,
     pub settings: ViewSettings,
@@ -26,6 +27,7 @@ pub struct PrepareRequest {
     pub reuse_view: bool,
 }
 pub struct Prepared {
+    pub tree: Arc<PreparedTree>,
     pub revision: u64,
     pub snapshot: Arc<LibrarySnapshot>,
     pub view: Arc<MediaView>,
@@ -39,6 +41,25 @@ pub struct Prepared {
     pub needs_full_font: bool,
     pub view_reused: bool,
     settings: ViewSettings,
+}
+
+pub struct PreparedTree {
+    pub snapshot: Arc<LibrarySnapshot>,
+    pub order: Vec<usize>,
+    pub children: HashMap<PathBuf, u64>,
+}
+impl PreparedTree {
+    fn build(snapshot: Arc<LibrarySnapshot>, settings: &ViewSettings) -> Self {
+        let paths = snapshot.directories.iter().map(|d| d.path.clone()).collect::<Vec<_>>();
+        let order = view::directory_order(&snapshot, settings, &paths);
+        let mut children = HashMap::new();
+        for dir in &snapshot.directories {
+            if let Some(parent) = &dir.parent {
+                *children.entry(parent.clone()).or_default() += 1;
+            }
+        }
+        Self { snapshot, order, children }
+    }
 }
 
 // Dimensions, duration, errors and scan progress do not change ordering/grouping.
@@ -180,7 +201,13 @@ impl PrepareService {
                                     .any(|ch| (ch as u32) >= 0x2e80 && !charset.contains(&ch))
                             })
                     });
+                let tree_source = request.tree.clone().unwrap_or_else(|| request.snapshot.clone());
+                let tree = request.previous.as_ref().filter(|p|
+                    Arc::ptr_eq(&p.tree.snapshot, &tree_source) && p.settings == request.settings)
+                    .map(|p| p.tree.clone()).unwrap_or_else(||
+                        Arc::new(PreparedTree::build(tree_source, &request.settings)));
                 let prepared = Arc::new(Prepared {
+                    tree,
                     directory_stats: reusable.map(|p|p.directory_stats.clone()).unwrap_or_else(||
                         Arc::new(view.groups.iter().map(|g|(g.directory.clone(),(g.counts,g.direct_folders))).collect())),
                     automatic_collapsed: Arc::new(automatic_collapsed),
@@ -188,7 +215,7 @@ impl PrepareService {
                     media_directories: reusable
                         .map(|p| p.media_directories.clone())
                         .unwrap_or_else(|| {
-                            Arc::new(crate::media_jump::MediaDirectoryIndex::build(&view))
+                            Arc::new(crate::media_jump::MediaDirectoryIndex::build_with_video_ids(&view, &request.snapshot.files.iter().filter(|m|m.file.kind==crate::domain::MediaKind::Video).map(|m|m.id).collect()))
                         }),
                     revision: request.revision,
                     snapshot: request.snapshot,
@@ -287,6 +314,7 @@ mod tests {
         revision: u64,
     ) -> Arc<Prepared> {
         service.submit(PrepareRequest {
+            tree: None,
             revision,
             snapshot: Arc::new(snapshot),
             settings,

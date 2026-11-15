@@ -48,7 +48,7 @@ mod tests {
                     let font = egui::FontId::proportional(16.);
                     // The pre-fix default_fonts-only build had no woman/rocket
                     // glyphs and silently rendered these filename characters blank.
-                    for character in ['照', '片', '👩', '🚀', '📷'] {
+                    for character in ['照', '片', '势', '松', '👩', '🚀', '📷'] {
                         assert!(fonts.has_glyph(&font, character), "Missing {character}");
                     }
                     let text = fonts.layout_no_wrap("👩‍🚀".into(), font, egui::Color32::WHITE);

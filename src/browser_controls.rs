@@ -501,6 +501,20 @@ impl Browser {
             if matches!(&event, egui::Event::PointerGone) {
                 pointer = None;
             }
+            if !blocked && pointer.is_some_and(|pos| self.volume_regions.iter().any(|r|r.contains(pos))) {
+                if let egui::Event::MouseWheel {unit, delta, ..}=&event {
+                    if delta.y!=0. {
+                        let steps=match unit {egui::MouseWheelUnit::Line=>delta.y, egui::MouseWheelUnit::Point=>delta.y/40., egui::MouseWheelUnit::Page=>delta.y.signum()};
+                        self.volume=(self.volume+steps*5.).clamp(0.,400.);
+                        if let Some(p)=&self.player {let _=p.lock().unwrap().set("volume",&self.volume.to_string());}
+                        ctx.request_repaint();
+                        continue;
+                    }
+                }
+            }
+            if !blocked && matches!(&event,egui::Event::Key{key:egui::Key::D,pressed:true,modifiers,..} if (modifiers.ctrl || modifiers.command) && !modifiers.alt && !modifiers.shift) {
+                if first_key {self.favorite_shortcut();}continue;
+            }
             // egui-winit translates actual Ctrl+C / Ctrl+X to semantic events.
             // Leave text editors and dialogs to handle their own clipboard.
             if !blocked
@@ -774,12 +788,10 @@ impl Browser {
                 }
                 Action::TogglePause => self.toggle_detail_pause(),
                 Action::Fullscreen => {
-                    let video = self.detail.as_ref().is_some_and(|d| self.prepared.as_ref()
-                        .and_then(|p| p.lookup.get(&d.id).map(|i| p.snapshot.files[*i].file.kind)) == Some(MediaKind::Video));
-                    if video { self.toggle_video_fullscreen(); }
+                    if self.detail.is_some() { self.toggle_video_fullscreen(); }
                     else {
                         self.fullscreen = !self.fullscreen;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                        self.apply_fullscreen(self.fullscreen);
                     }
                 }
                 Action::Escape => {
@@ -787,7 +799,7 @@ impl Browser {
                         self.exit_video_fullscreen();
                     } else if self.fullscreen {
                         self.fullscreen = false;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                        self.apply_fullscreen(false);
                     } else {
                         self.close_detail();
                     }

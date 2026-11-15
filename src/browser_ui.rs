@@ -200,8 +200,8 @@ impl Browser {
                     (1, media_browser::ui_text!(msg_de314b445e07)),
                     (2, media_browser::ui_text!(msg_6fe9a5e2e86b)),
                 ] {
-                    egui::CollapsingHeader::new(title)
-                        .default_open(kind == 0)
+                    egui::CollapsingHeader::new(format!("{}  {}", title, self.places.list(kind).len()))
+                        .default_open(false)
                         .icon(|ui, openness, response| icons::collapse(ui, openness, response))
                         .show(ui, |ui| {
                             if kind == 0 {
@@ -456,6 +456,7 @@ impl Browser {
                             let sort_combo=egui::ComboBox::from_id_salt("sort")
                                 .width(82.)
                                 .selected_text(match self.settings.sort {
+                                    SortField::Folder => media_browser::ui_text!(folder_sort_label),
                                     SortField::Name => media_browser::ui_text!(msg_a6e48adc26d6),
                                     SortField::Modified => {
                                         media_browser::ui_text!(msg_257bbcc44c83)
@@ -478,15 +479,17 @@ impl Browser {
                                         SortField::Size,
                                         media_browser::ui_text!(msg_b9bf6916437a),
                                     );
+                                    let folder=ui.selectable_value(&mut self.settings.sort,SortField::Folder,media_browser::ui_text!(folder_sort_label)).on_hover_text(media_browser::ui_text!(folder_sort_hint));
+                                    if folder.clicked(){self.settings.descending=false;}
                                     if let Some(smoke)=self.design_smoke.as_mut() {
-                                        smoke.sort_options=vec![(SortField::Name,name.rect),(SortField::Modified,modified.rect),(SortField::Size,size.rect)];
+                                        smoke.sort_options=vec![(SortField::Name,name.rect),(SortField::Modified,modified.rect),(SortField::Size,size.rect),(SortField::Folder,folder.rect)];
                                     }
                                 });
-                            let reverse=ui.button(if self.settings.descending {
+                            let reverse=ui.add_enabled(self.settings.sort!=SortField::Folder,egui::Button::new(if self.settings.sort==SortField::Folder {media_browser::ui_text!(folder_sort_fixed)} else if self.settings.descending {
                                     media_browser::ui_text!(msg_4b77c3546823)
                                 } else {
                                     media_browser::ui_text!(msg_ca715c0d8d83)
-                                });
+                                })).on_disabled_hover_text(media_browser::ui_text!(folder_sort_hint));
                             if let Some(smoke)=self.design_smoke.as_mut() {
                                 smoke.sort_combo=Some(sort_combo.response.rect);
                                 smoke.reverse_sort=Some(reverse.rect);
@@ -891,8 +894,8 @@ impl Browser {
             return;
         }
         let bar = Rect::from_min_max(
-            egui::pos2(visible.left() + 8., visible.bottom() - 76.),
-            visible.right_bottom() - egui::vec2(8., 8.),
+            egui::pos2(visible.left() + 6., visible.bottom() - 58.),
+            visible.right_bottom() - egui::vec2(6., 6.),
         );
         self.control_regions.push(bar);
         self.preview_controls_rect = Some(bar);
@@ -907,12 +910,12 @@ impl Browser {
         ui.scope_builder(
             egui::UiBuilder::new()
                 .id_salt(("video-controls", id))
-                .max_rect(bar.shrink(8.))
+                .max_rect(bar.shrink(6.))
                 .layout(egui::Layout::top_down(egui::Align::Min)),
             |ui| {
                 ui.spacing_mut().interact_size.y = 20.;
-                ui.spacing_mut().button_padding = egui::vec2(6., 2.);
-                ui.spacing_mut().item_spacing = egui::vec2(6., 2.);
+                ui.spacing_mut().button_padding = egui::vec2(4., 0.);
+                ui.spacing_mut().item_spacing = egui::vec2(4., 0.);
                 let p = player.lock().unwrap();
                 let duration = p.number("duration").unwrap_or(0.);
                 let mut time = self
@@ -920,7 +923,7 @@ impl Browser {
                     .target()
                     .unwrap_or_else(|| p.number("time-pos").unwrap_or(0.));
                 ui.horizontal(|ui| {
-                    if icons::icon_button(
+                    if icons::icon_button_with_size(
                         ui,
                         if p.text("pause").as_deref() == Some("yes") {
                             icons::Glyph::Play
@@ -932,6 +935,7 @@ impl Browser {
                         } else {
                             media_browser::ui_text!(msg_8d12fc0d4eb2)
                         },
+                        egui::vec2(24.,20.),
                     )
                     .clicked()
                     {
@@ -949,7 +953,10 @@ impl Browser {
                         })
                         .size(11.),
                     );
-                    if icons::icon_button(
+                    let remaining=ui.available_width();
+                    let volume_width=if bar.width()>320. {100.} else {24.};
+                    ui.add_space((remaining-volume_width-4.).max(0.));
+                    let mute=icons::icon_button_with_size(
                         ui,
                         if self.muted {
                             icons::Glyph::Muted
@@ -961,28 +968,32 @@ impl Browser {
                         } else {
                             media_browser::ui_text!(msg_3d85e020e1e3)
                         },
-                    )
-                    .clicked()
-                    {
+                        egui::vec2(24.,20.),
+                    );
+                    self.volume_regions.push(mute.rect);
+                    if mute.clicked() {
                         self.muted = !self.muted;
                         let _ = p.set("mute", if self.muted { "yes" } else { "no" });
                     }
                     if bar.width() > 320. {
+                        ui.spacing_mut().slider_width=64.;
                         let volume = ui.add_sized(
                             [65., 18.],
                             super::modern_ui::QuietSlider(
-                                egui::Slider::new(&mut self.volume, 0.0..=400.).show_value(false),
+                                modern_ui::volume_slider(&mut self.volume),
                             ),
                         );
+                        self.preview_volume_rect=Some(volume.rect);
+                        self.volume_regions.push(volume.rect.union(mute.rect));
                         if volume.changed() {
                             let _ = p.set("volume", &format!("{:.1}", self.volume));
                         }
                     }
                 });
                 if duration > 0. {
-                    ui.spacing_mut().slider_width = bar.width() - 16.;
+                    ui.spacing_mut().slider_width = bar.width() - 12.;
                     let response = ui.add_sized(
-                        [bar.width() - 16., 16.],
+                        [bar.width() - 12., 14.],
                         super::modern_ui::QuietSlider(
                             egui::Slider::new(&mut time, 0.0..=duration).show_value(false),
                         ),

@@ -1,6 +1,6 @@
 [package]
 name = "media-browser"
-version = "0.4.76"
+version = "0.4.77"
 edition = "2024"
 description = "Glimpse - Offline native media browser for large displays"
 default-run = "media-browser"

@@ -282,11 +282,9 @@ impl Browser {
             return label.into();
         }
         let n = self.prepared.as_ref().map_or(0, |p| {
-            p.view
-                .sequence
-                .iter()
+            self.selection.iter()
                 .filter(|id| {
-                    self.selection.contains(id)
+                    p.position(**id).is_some()
                         && p.lookup
                             .get(id)
                             .is_some_and(|i| p.snapshot.files[*i].file.kind == MediaKind::Image)
@@ -474,7 +472,7 @@ impl Browser {
                 speed - self.playback_speed,
             )));
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for rate in [0.5, 1., 1.25, 1.5, 2.] {
                 if ui
                     .selectable_label(self.playback_speed == rate, format!("{rate}×"))

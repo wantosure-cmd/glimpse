@@ -57,7 +57,14 @@ impl Browser {
     pub(super) fn favorite_shortcut(&mut self) {
         if self.features.cleanup_blocks_input() || self.features.favorites_error.is_some() {return;}
         let Some(p)=&self.prepared else{return;};
-        let paths:Vec<_>=p.snapshot.files.iter().filter(|r| self.detail.as_ref().map_or_else(||self.selection.contains(&r.id),|v|v.id==r.id)).map(|r|r.file.path.clone()).collect();
+        let path_for = |id:&MediaId| {
+            let r = p.snapshot.files.get(*p.lookup.get(id)?)?;
+            (r.id == *id).then(|| r.file.path.clone())
+        };
+        let paths:Vec<_> = match &self.detail {
+            Some(viewer) => path_for(&viewer.id).into_iter().collect(),
+            None => self.selection.iter().filter_map(path_for).collect(),
+        };
         if paths.is_empty(){return;}
         let remove=paths.iter().all(|p|self.features.favorites.paths.contains(p));
         let mut next=(*self.features.favorites).clone();
@@ -147,6 +154,7 @@ impl Browser {
         }
     }
     pub(super) fn select_favorites(&mut self, folder: Option<&Path>) {
+        self.selection_anchor = None;
         self.selection.clear();
         self.selected_folders.clear();
         if let Some(p) = &self.prepared {
@@ -163,27 +171,6 @@ impl Browser {
                     })
                     .copied(),
             );
-        }
-    }
-    pub(super) fn favorites_toolbar(&mut self, ui: &mut egui::Ui, mini: bool) {
-        let label = media_browser::ui_text!(msg_094e6eafb9a2).trim_start_matches('★').trim();
-        let toggle = if mini {
-            let icon = if self.features.only_favorites { icons::Glyph::StarFilled } else { icons::Glyph::Star };
-            icons::icon_button(ui, icon, label)
-        } else {
-            icons::labeled_button(ui, icons::Glyph::Star, label, self.features.only_favorites)
-        };
-        if toggle.clicked() {
-            self.features.only_favorites = !self.features.only_favorites;
-            self.prepare_dirty = true;
-            self.prepare_after = Instant::now();
-            self.selection.clear();
-        }
-        if ui
-            .small_button(media_browser::ui_text!(msg_0dd6971d63de))
-            .clicked()
-        {
-            self.select_favorites(None);
         }
     }
     pub(super) fn favorite_menu(&mut self, ui: &mut egui::Ui, path: &Path) {
@@ -258,8 +245,7 @@ impl Browser {
                 // Never fall back to a stale list selection if the viewer disappeared.
                 path_for(&viewer.id).into_iter().collect()
             } else {
-                p.view.sequence.iter()
-                    .filter(|id| self.selection.contains(id))
+                p.selected_in_view(&self.selection)
                     .filter_map(path_for)
                     .collect()
             };

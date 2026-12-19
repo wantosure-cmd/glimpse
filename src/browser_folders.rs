@@ -175,25 +175,19 @@ impl Browser {
                 title_rect.bottom(),
             ),
         );
-        child.painter().with_clip_rect(name_rect).text(
-            name_rect.left_center() + egui::vec2(3., 0.),
-            egui::Align2::LEFT_CENTER,
-            &header.title,
-            egui::FontId::proportional(14.),
-            modern_ui::TEXT,
-        );
+        // Use the same shaped text for painting and the clickable title.
+        let title = child.painter().layout_no_wrap(header.title.clone(),egui::FontId::proportional(14.),modern_ui::TEXT);
+        let icon_width = if name_rect.width()>110. {21.} else {0.};
+        if icon_width>0. {
+            icons::paint_sized(child.painter(),Rect::from_center_size(name_rect.left_center()+egui::vec2(10.,0.),egui::Vec2::splat(15.)),
+                icons::Glyph::Folder,ui.visuals().selection.stroke.color,15.);
+        }
+        let name_width = title.size().x + 6. + icon_width;
+        let clip=name_rect.intersect(child.clip_rect());
+        child.painter().with_clip_rect(clip).galley(
+            name_rect.left_center()+egui::vec2(3.+icon_width,-title.size().y/2.),title,modern_ui::TEXT);
         let totals_rect = Rect::from_min_max(egui::pos2(title_rect.right()-stats_width, title_rect.top()), title_rect.max);
         folder_totals(&child, totals_rect, [header.counts.images, header.counts.videos, header.direct_folders]);
-        let name_width = child
-            .painter()
-            .layout_no_wrap(
-                header.title.clone(),
-                egui::FontId::proportional(14.),
-                modern_ui::TEXT,
-            )
-            .size()
-            .x
-            + 6.;
         let name_hit = Rect::from_min_size(
             title_rect.min,
             egui::vec2(

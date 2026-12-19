@@ -13,17 +13,12 @@ impl Browser {
         let Some(p) = self.prepared.clone() else {
             return;
         };
-        let ids = single.map(|id| HashSet::from([id])).unwrap_or_else(|| {
-            self.detail
-                .as_ref()
-                .map(|v| HashSet::from([v.id]))
-                .unwrap_or_else(|| self.selection.clone())
-        });
-        let requests: Vec<_> = p
-            .view
-            .sequence
-            .iter()
-            .filter(|id| ids.contains(id))
+        let single_ids;
+        let ids = if let Some(id) = single.or_else(|| self.detail.as_ref().map(|v| v.id)) {
+            single_ids = HashSet::from([id]);
+            &single_ids
+        } else { &self.selection };
+        let requests: Vec<_> = p.selected_in_view(ids)
             .filter_map(|id| p.lookup.get(id).map(|i| &p.snapshot.files[*i]))
             .filter(|r| r.file.kind == MediaKind::Image)
             .map(|r| (r.id, r.file.clone()))

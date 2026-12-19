@@ -121,7 +121,8 @@ impl Browser {
                     })
                     .fold(0_f32, f32::max)
                     + 4.;
-                let speed_width = if compact { 0. } else { 54. + ui.spacing().item_spacing.x };
+                let rate_width = if compact { 42. } else { 54. };
+                let speed_width = rate_width + ui.spacing().item_spacing.x;
                 let seek_width = (ui.available_width() - speed_width
                     - 3. * 20.
                     - 2. * time_width
@@ -239,15 +240,23 @@ impl Browser {
                 if volume_response.changed() || volume_response.double_clicked() {
                     let _ = p.set("volume", &format!("{:.1}", self.volume));
                 }
-                if !compact {
-                    // Keep the same 20-point row as the transport icons regardless of menu padding.
-                    let (rect, button) = ui.allocate_exact_size(egui::vec2(54.,20.),egui::Sense::click());
-                    let rate = format!("{:.2}×", self.playback_speed);
+                {
+                    let (rect, button) = ui.allocate_exact_size(egui::vec2(rate_width,20.),egui::Sense::click());
+                    let rate = format!("{}×", self.playback_speed);
                     button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button,ui.is_enabled(),&rate));
-                    let fill = if button.hovered() || button.has_focus() {modern_ui::RAISED} else {modern_ui::SURFACE};
+                    let changed=(self.playback_speed-1.).abs()>0.001;
+                    let accent=ui.visuals().selection.stroke.color;
+                    let fill = if button.hovered() || button.has_focus() {modern_ui::RAISED}
+                        else if changed {accent.gamma_multiply(0.22)} else {modern_ui::SURFACE};
                     ui.painter().rect_filled(rect,modern_ui::CONTROL_RADIUS,fill);
-                    ui.painter().text(rect.center(),egui::Align2::CENTER_CENTER,rate,
-                        egui::FontId::proportional(12.),modern_ui::TEXT);
+                    let ink=if changed {accent} else {modern_ui::TEXT};
+                    ui.painter().text(rect.center()-egui::vec2(if compact {0.} else {6.},0.),egui::Align2::CENTER_CENTER,rate,
+                        egui::FontId::proportional(if compact {11.}else{12.}),ink);
+                    if !compact {
+                        icons::paint_sized(ui.painter(),Rect::from_center_size(rect.right_center()-egui::vec2(8.,0.),egui::Vec2::splat(11.)),icons::Glyph::Down,ink,11.);
+                    }
+                    self.control_focused |= button.has_focus();
+                    let button=button.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(media_browser::ui_text!(speed_label));
                     self.detail_layout.speed=Some(rect);
                     self.control_regions.push(rect);
                     egui::Popup::menu(&button).show(|ui|self.play_fields(ui));
@@ -776,8 +785,8 @@ impl Browser {
             .x
             + 8.;
         let available = (bar.available_width() - progress_width - 12.).max(40.);
-        let folder_width = (available * 0.28).clamp(50., 240.);
-        let title_width = (available - folder_width - 6.).max(20.);
+        let folder_width = if available < 310. {0.} else {(available * 0.24).min(215.)};
+        let title_width = (available - folder_width - if folder_width>0. {6.} else {0.}).max(20.);
         let title = bar
             .allocate_ui_with_layout(
                 egui::vec2(title_width, 28.),
@@ -799,7 +808,7 @@ impl Browser {
         }
         title.clone().on_hover_text(name.as_str());
         title.context_menu(|ui| self.detail_context_menu(ui, record, viewer, next, close));
-        {
+        if folder_width>0. {
             let directory = bar
                 .allocate_ui_with_layout(
                     egui::vec2(folder_width, 28.),
@@ -824,10 +833,9 @@ impl Browser {
                 .on_hover_text(display_path(&record.file.parent));
             directory.context_menu(|ui| self.detail_context_menu(ui, record, viewer, next, close));
         }
-        bar.add_sized(
-            egui::vec2(progress_width, 28.),
-            egui::Label::new(egui::RichText::new(count).size(11.).color(modern_ui::MUTED)),
-        );
+        let (badge,_) = bar.allocate_exact_size(egui::vec2(progress_width,21.),egui::Sense::hover());
+        bar.painter().rect_filled(badge,7.,modern_ui::SURFACE);
+        bar.painter().text(badge.center(),egui::Align2::CENTER_CENTER,count,egui::FontId::proportional(11.),modern_ui::TEXT);
         self.video_fullscreen_button(ui, canvas);
         *close |= self.detail_close_corner(ui,canvas,true);
         self.detail_layout.header = Some(canvas);

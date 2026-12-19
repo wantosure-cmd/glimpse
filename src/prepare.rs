@@ -49,6 +49,21 @@ impl Prepared {
         let index = self.navigation.positions[*self.lookup.get(&id)?];
         (index != usize::MAX).then_some(index)
     }
+    /// Keep UI operations in view order without scanning the whole library for
+    /// a few selections. Large selections use the existing linear traversal.
+    pub fn selected_in_view<'a>(&'a self, ids: &'a HashSet<MediaId>)
+        -> Box<dyn Iterator<Item = &'a MediaId> + 'a>
+    {
+        let sequence = &self.view.sequence;
+        if ids.len() <= 64 || ids.len() <= sequence.len() / 32 {
+            let mut positions: Vec<_> = ids.iter().filter_map(|id| self.position(*id)).collect();
+            positions.sort_unstable();
+            Box::new(positions.into_iter().map(|i| &sequence[i]))
+        } else {
+            Box::new(sequence.iter().filter(|id| ids.contains(id)))
+        }
+    }
+
     pub fn next_video_after(&self, index: usize) -> Option<MediaId> {
         let videos = &self.navigation.videos;
         let slot = videos.partition_point(|&pos| pos <= index);
@@ -423,11 +438,15 @@ mod tests {
         let mut settings = ViewSettings { descending: true, ..Default::default() };
         let all = prepare(&service, data.clone(), settings.clone(), None, 1);
         assert_eq!(all.view.sequence, [3, 2, 1]);
+        let ids = HashSet::from([1,3,2,999]);
+        assert_eq!(all.selected_in_view(&ids).copied().collect::<Vec<_>>(), [3,2,1]);
+        assert_eq!(all.selected_in_view(&(1..=80).collect()).copied().collect::<Vec<_>>(), [3,2,1]);
         assert_eq!(all.position(3), Some(0));
         assert_eq!(all.next_video_after(0), Some(1));
         assert_eq!(all.next_video_after(2), None);
         settings.filter = view::MediaFilter::Images;
         let images = prepare(&service, data, settings, Some(all), 2);
+        assert_eq!(images.selected_in_view(&ids).copied().collect::<Vec<_>>(), [2]);
         assert_eq!(images.position(2), Some(0));
         assert_eq!(images.position(1), None);
         assert_eq!(images.position(-1), None);

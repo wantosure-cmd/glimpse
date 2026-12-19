@@ -464,7 +464,8 @@ impl Panel {
                         tr!(cache_png),
                         u.count
                     ));
-                    ui.weak(src.to_string_lossy());
+                    let path=src.to_string_lossy();
+                    ui.add(egui::Label::new(egui::RichText::new(path.as_ref()).weak()).truncate()).on_hover_text(path.as_ref());
                     if self.confirm.as_ref() == Some(src) {
                         ui.label(tr!(cache_warning));
                         ui.horizontal_wrapped(|ui| {

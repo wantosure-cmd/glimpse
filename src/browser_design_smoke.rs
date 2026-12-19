@@ -163,6 +163,7 @@ impl DesignSmoke {
             "detail_canvas":b.detail_layout.canvas.map(|r|[r.left(),r.top(),r.width(),r.height()])}));
         let rect = |r: Rect| [r.left(), r.top(), r.width(), r.height()];
         let mut row = serde_json::json!({"name":name,"screen":rect(ctx.content_rect()),"pixels_per_point":ctx.pixels_per_point(),"sidebar_open":b.sidebar_open,"sidebar_pinned":b.pinned,"toolbar_sidebar":self.toolbar_sidebar.map(rect),"toolbar_search":self.toolbar_search.map(rect),"toolbar_refresh":self.toolbar_refresh.map(rect),"toolbar_folder":self.toolbar_folder.map(rect),"toolbar_settings":self.toolbar_settings.map(rect),"toolbar_brand":self.toolbar_brand.map(rect),"performance":self.performance_rect.map(rect),"toolbar_filter":self.toolbar_filter.map(rect),"settings":b.workspace.settings_open,"command":b.workspace.command_open,"category":format!("{:?}",b.workspace.category),"settings_rect":b.workspace.settings_rect.map(rect),"command_rect":b.workspace.command_rect.map(rect),"query":b.workspace.query,"selected":b.workspace.selected,"filter":format!("{:?}",b.settings.filter),"video_rotate":b.player.as_ref().and_then(|p|p.lock().unwrap().number("video-rotate")),"popup_open":egui::Popup::is_any_open(ctx),"menu_rect":self.menu_rect.map(rect),"rotation_regions":self.rotation_regions.iter().map(|(k,r)|(*k,rect(*r))).collect::<Vec<_>>(),"status":b.status,"transport":b.detail_layout.transport.map(rect),"seek":b.detail_layout.seek.map(rect),"volume_slider":b.detail_layout.volume.map(rect),"play_pause":b.detail_layout.play_pause.map(rect),"mute_button":b.detail_layout.mute.map(rect),"expand_button":b.detail_layout.expand.map(rect),"current_time":b.detail_layout.current_time.map(rect),"total_time":b.detail_layout.total_time.map(rect),"volume":b.volume,"muted":b.muted,"pause":b.player.as_ref().and_then(|p|p.lock().unwrap().text("pause")),"time":b.player.as_ref().and_then(|p|p.lock().unwrap().number("time-pos")),"duration":b.player.as_ref().and_then(|p|p.lock().unwrap().number("duration")),"video_region":b.video_region.map(|(_,r)|rect(r)),"display_size":b.player.as_ref().and_then(|p|p.lock().unwrap().display_size())});
+        row["speed_button"]=serde_json::json!(b.detail_layout.speed.map(rect));
         row["detail_open"] = serde_json::json!(b.detail.is_some());
         row["detail_close"] = serde_json::json!(b.detail_layout.close.map(rect));
         row["detail_close_visual"] = serde_json::json!(b.detail_layout.close_visual.map(rect));
@@ -855,6 +856,13 @@ impl DesignSmoke {
                 None
             }
             54 => {
+                let controls=[b.detail_layout.play_pause,b.detail_layout.current_time,b.detail_layout.seek,
+                    b.detail_layout.total_time,b.detail_layout.mute,b.detail_layout.volume,b.detail_layout.speed,b.detail_layout.expand];
+                if controls.iter().any(|r| r.is_none_or(|r|r.left()<0. || r.right()>ctx.content_rect().right()+1.))
+                    || controls.windows(2).any(|pair|pair[0].unwrap().right()>pair[1].unwrap().left()+0.5) {
+                    self.finish(ctx,Some("Compact video controls missing or overlapping"));
+                    return;
+                }
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(820., 720.)));
                 None
             }

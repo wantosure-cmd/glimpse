@@ -1,6 +1,33 @@
 //! Quiet, layered native desktop design tokens; no WebView.
 pub(super) use super::components::*;
 use super::*;
+// A single, fixed-height action surface avoids label-driven row jumps.
+fn toolbar_action(ui:&mut egui::Ui, glyph:Option<icons::Glyph>, label:&str, compact:bool,
+    active:bool) -> egui::Response {
+    let accent=ui.visuals().selection.stroke.color;
+    let font=egui::FontId::proportional(12.);
+    let text=(!compact).then(||ui.painter().layout_no_wrap(label.into(),font,Color32::PLACEHOLDER));
+    let size=text.as_ref().map_or(28.,|t|t.size().x+if glyph.is_some(){36.}else{18.});
+    let (r,response)=ui.allocate_exact_size(egui::vec2(size,28.),egui::Sense::click());
+    let hover=response.hovered()||response.has_focus();
+    let ink=if active{accent}else if hover || glyph.is_none(){TEXT}else{MUTED};
+    let fill=if active{accent.gamma_multiply(0.18)}else if hover{RAISED}else{CANVAS};
+    ui.painter().rect_filled(r,7.,fill);
+    ui.painter().rect_stroke(r,7.,egui::Stroke::new(1.,if response.has_focus(){accent}else if active{accent.gamma_multiply(0.5)}else{BORDER.gamma_multiply(0.72)}),egui::StrokeKind::Inside);
+    let center=if compact{r.center()}else{r.left_center()+egui::vec2(15.,0.)};
+    if let Some(icon)=glyph{
+        icons::paint_sized(ui.painter(),Rect::from_center_size(center,egui::Vec2::splat(15.)),icon,ink,15.);
+    }else if compact{
+        for y in [-4.,4.] {for x in [-4.,4.]{
+            ui.painter().rect_filled(Rect::from_center_size(center+egui::vec2(x,y),egui::Vec2::splat(6.)),1.5,ink);
+        }}
+    }
+    if let Some(t)=text{
+        ui.painter().galley(r.right_center()-egui::vec2(t.size().x+9.,t.size().y/2.),t,ink);
+    }
+    response.widget_info(||egui::WidgetInfo::selected(egui::Role::Button,ui.is_enabled(),active,label));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label)
+}
 pub(super) fn quiet_menu(ui: &mut egui::Ui) {
     // Reused context-menu Areas must remain above a detail Modal raised on reopen.
     ui.ctx().move_to_top(ui.layer_id());
@@ -253,7 +280,7 @@ impl Browser {
             (MediaFilter::Videos, media_browser::ui_text!(msg_c20f7618d330), Some(Glyph::Video)),
         ];
         let wide = controls_width > 320.;
-        let w = (controls_width - 59.).clamp(105., if wide { 224. } else { 168. });
+        let w = (controls_width - 49.).clamp(96., if wide { 220. } else { 168. });
         let (rail, _) = ui.allocate_exact_size(egui::vec2(w, 28.), egui::Sense::hover());
         ui.painter().rect_filled(rail, 8., CANVAS);
         ui.painter().rect_stroke(rail, 8., egui::Stroke::new(1., BORDER), egui::StrokeKind::Inside);
@@ -293,15 +320,30 @@ impl Browser {
         }
     }
 
+    fn favorite_filter(&mut self,ui:&mut egui::Ui,compact:bool) {
+        let active=self.features.only_favorites;
+        let icon=if active {icons::Glyph::StarFilled}else{icons::Glyph::Star};
+        if toolbar_action(ui,Some(icon),media_browser::ui_text!(favorites_filter),compact,active).clicked(){
+            self.features.only_favorites=!active;
+            self.prepare_dirty=true;
+            self.prepare_after=Instant::now();
+            self.selection.clear();
+            self.selected_folders.clear();
+            self.selection_anchor=None;
+        }
+    }
     fn browse_options(&mut self, ui: &mut egui::Ui, old: ViewSettings, split: bool) {
         use super::icons::{icon_button, Glyph};
         if !split { toolbar_divider(ui); }
-        let mini = split && ui.available_width() < 580.;
-        self.favorites_toolbar(ui, mini);
-        if !mini { toolbar_divider(ui); }
+        let available = ui.available_width();
+        let mini = available < 510.;
+        let tiny = available < 410.;
+        if split && available < 350. { self.favorite_filter(ui,true); }
+        ui.spacing_mut().slider_width = if tiny {44.} else if mini {64.} else {(available*0.16).clamp(78.,120.)};
+        let sort_bg = ui.painter().add(egui::Shape::Noop);
         if let Some(smoke)=self.design_smoke.as_mut() {smoke.sort_options.clear();}
         let sort_combo=egui::ComboBox::from_id_salt("sort")
-            .width(if mini { 72. } else { 82. })
+            .width(if tiny { 72. } else { 90. })
             .selected_text(match self.settings.sort {
                 SortField::Folder => media_browser::ui_text!(folder_sort_label),
                 SortField::Name => media_browser::ui_text!(msg_a6e48adc26d6),
@@ -340,12 +382,13 @@ impl Browser {
             media_browser::ui_text!(msg_ca715c0d8d83)
         };
         let reverse = ui.add_enabled_ui(self.settings.sort != SortField::Folder, |ui| {
-            if mini {
-                icons::compact_icon_button(ui, if self.settings.descending { Glyph::ArrowDown } else { Glyph::Up }, direction)
-            } else {
-                ui.button(direction)
-            }
+            icons::icon_button_with_size(ui,
+                if self.settings.descending || self.settings.sort == SortField::Folder { Glyph::ArrowDown } else { Glyph::Up },
+                direction, egui::vec2(if tiny {20.} else {28.},28.))
         }).inner.on_disabled_hover_text(media_browser::ui_text!(folder_sort_hint));
+        let order_rect=sort_combo.response.rect.union(reverse.rect);
+        ui.painter().set(sort_bg,egui::Shape::rect_filled(order_rect,7.,CANVAS));
+        ui.painter().rect_stroke(order_rect,7.,egui::Stroke::new(1.,BORDER.gamma_multiply(0.72)),egui::StrokeKind::Inside);
         if let Some(smoke)=self.design_smoke.as_mut() {
             smoke.sort_combo=Some(sort_combo.response.rect);
             smoke.reverse_sort=Some(reverse.rect);
@@ -354,10 +397,10 @@ impl Browser {
             self.settings.descending = !self.settings.descending;
         }
         let group = media_browser::ui_text!(msg_4bd9567589ed);
-        ui.checkbox(&mut self.settings.type_groups, group);
-        if mini {
-            ui.spacing_mut().slider_width = 52.;
-        } else {
+        if toolbar_action(ui,None,group,mini,self.settings.type_groups).clicked(){
+            self.settings.type_groups = !self.settings.type_groups;
+        }
+        if !mini {
             toolbar_divider(ui);
             ui.weak(media_browser::ui_text!(msg_a623478771b1));
         }
@@ -374,6 +417,7 @@ impl Browser {
         if old != self.settings || size.changed() {
             if old.filter != self.settings.filter {
                 self.selection.clear();
+                self.selected_folders.clear();
                 self.selection_anchor = None;
             }
             self.prepare_dirty = true;
@@ -386,35 +430,36 @@ impl Browser {
         } else {
             media_browser::ui_text!(msg_74966e20df2e)
         };
-        let select = if mini { icon_button(ui, Glyph::Select, label) } else { ui.button(label) };
+        let selecting=!self.selection.is_empty();
+        let select = toolbar_action(ui,Some(Glyph::Select),label,
+            mini || selecting || ui.available_width()<155.,selecting);
         if select.clicked() {
-            if self.selection.is_empty() {
-                self.select_all();
-            } else {
-                self.selection.clear();
-            }
+            self.selection_anchor=None;
+            self.selected_folders.clear();
+            if selecting {self.selection.clear();} else {self.select_all();}
+        }
+        let fav=media_browser::ui_text!(msg_0dd6971d63de);
+        if !selecting && ui.available_width()>122. {
+            if toolbar_action(ui,None,fav,false,false).clicked(){self.select_favorites(None);}
+        } else {
+            let menu=icons::compact_icon_button(ui,Glyph::Down,fav);
+            egui::Popup::menu(&menu).show(|ui|{
+                if ui.button(fav).clicked(){self.select_favorites(None);ui.close();}
+                if selecting && ui.button(media_browser::ui_text!(msg_3a5040b68abf)).clicked(){
+                    self.select_all();ui.close();
+                }
+            });
         }
         if !self.selection.is_empty() {
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(media_browser::ui_format!(
-                        msg_1c63eccd9001,
-                        self.selection.len()
-                    ))
-                    .color(self.workspace.appearance.accent()),
-                )
-                .wrap_mode(egui::TextWrapMode::Extend),
-            );
-            if icon_button(
-                ui,
-                Glyph::Rotate,
-                media_browser::ui_text!(msg_9bd6e93b350e),
-            )
-            .on_hover_ui(|ui| {if self.selection.len()>1{ui.label(self.rotation_label(true,None));}})
-            .clicked()
-            {
-                self.begin_rotation(true, None);
+            let count=media_browser::ui_format!(msg_1c63eccd9001,self.selection.len());
+            let space=ui.available_width();
+            if space>78. {
+                let text=if space>142. {count.clone()}else{self.selection.len().to_string()};
+                ui.label(egui::RichText::new(text).size(12.).color(self.workspace.appearance.accent()));
             }
+            if icon_button(ui,Glyph::Rotate,media_browser::ui_text!(msg_9bd6e93b350e))
+                .on_hover_ui(|ui|{ui.label(count);if self.selection.len()>1 {ui.label(self.rotation_label(true,None));}})
+                .clicked(){self.begin_rotation(true,None);}
         }
     }
 
@@ -578,7 +623,7 @@ impl Browser {
                         }
                     }
                     ui.add_space(5.);
-                    let path_width = (ui.available_width() - 128.).clamp(40., 540.);
+                    let path_width = (ui.available_width() - 128.).clamp(40., 740.);
                     self.location_control(ui, path_width);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let close = self.window_close_button(ui);
@@ -647,7 +692,11 @@ impl Browser {
                                 self.outside_since = None;
                             }
                             toolbar_divider(ui);
-                            self.media_filters(ui, controls_width);
+                            if width >= 350. {
+                                let compact=controls_width < 416.;
+                                self.media_filters(ui, controls_width - if compact {34.} else {108.});
+                                self.favorite_filter(ui,compact);
+                            }else{self.media_filters(ui,controls_width);}
                             if !split { self.browse_options(ui, before.clone(), false); }
                         },
                     );
@@ -655,6 +704,9 @@ impl Browser {
                         egui::vec2(action_width, 28.),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
+                            let group=Rect::from_center_size(ui.next_widget_position()+egui::vec2(action_width/2.,0.),egui::vec2(action_width,28.));
+                            ui.painter().rect_filled(group,8.,CANVAS);
+                            ui.painter().rect_stroke(group,8.,egui::Stroke::new(1.,BORDER.gamma_multiply(0.72)),egui::StrokeKind::Inside);
                             let search = icon_button(
                                 ui,
                                 Glyph::Search,
@@ -737,11 +789,7 @@ impl Browser {
     }
     pub(super) fn copy_selected_paths(&self) {
         if let Some(p) = &self.prepared {
-            let text = p
-                .view
-                .sequence
-                .iter()
-                .filter(|id| self.selection.contains(id))
+            let text = p.selected_in_view(&self.selection)
                 .filter_map(|id| {
                     p.lookup
                         .get(id)

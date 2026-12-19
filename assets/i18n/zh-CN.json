@@ -8896,6 +8896,12 @@
       "source": "缓存后台任务中断",
       "references": [],
       "format_template": false
+    },
+    "favorites_filter": {
+      "text": "只看收藏",
+      "source": "只看收藏",
+      "references": [],
+      "format_template": false
     }
   },
   "managed_technical_sources": [

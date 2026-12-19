@@ -54,6 +54,7 @@ macro_rules! ui_text {
     (empty_folder_title) => { if $crate::ui_text::english() { "This folder is empty" } else { "当前文件夹为空" } };
     (empty_scan_failed_hint) => { if $crate::ui_text::english() { "Open Loading issues to see the reason and retry." } else { "请在“加载问题”中查看原因并重试。" } };
     (empty_scan_failed_title) => { if $crate::ui_text::english() { "This folder could not be fully read" } else { "当前文件夹未能完整读取" } };
+    (favorites_filter) => { if $crate::ui_text::english() { "Favorites" } else { "只看收藏" } };
     (file_bytes) => { if $crate::ui_text::english() { "File size" } else { "文件大小" } };
     (file_exists) => { if $crate::ui_text::english() { "Destination exists. Nothing overwritten." } else { "同名文件已存在，未覆盖" } };
     (file_options) => { if $crate::ui_text::english() { "File actions" } else { "文件操作" } };
@@ -732,6 +733,7 @@ macro_rules! ui_format {
     (empty_folder_title, $($args:tt)*) => { if $crate::ui_text::english() { format!("This folder is empty" , $($args)*) } else { format!("当前文件夹为空" , $($args)*) } };
     (empty_scan_failed_hint, $($args:tt)*) => { if $crate::ui_text::english() { format!("Open Loading issues to see the reason and retry." , $($args)*) } else { format!("请在“加载问题”中查看原因并重试。" , $($args)*) } };
     (empty_scan_failed_title, $($args:tt)*) => { if $crate::ui_text::english() { format!("This folder could not be fully read" , $($args)*) } else { format!("当前文件夹未能完整读取" , $($args)*) } };
+    (favorites_filter, $($args:tt)*) => { if $crate::ui_text::english() { format!("Favorites" , $($args)*) } else { format!("只看收藏" , $($args)*) } };
     (file_bytes, $($args:tt)*) => { if $crate::ui_text::english() { format!("File size" , $($args)*) } else { format!("文件大小" , $($args)*) } };
     (file_exists, $($args:tt)*) => { if $crate::ui_text::english() { format!("Destination exists. Nothing overwritten." , $($args)*) } else { format!("同名文件已存在，未覆盖" , $($args)*) } };
     (file_options, $($args:tt)*) => { if $crate::ui_text::english() { format!("File actions" , $($args)*) } else { format!("文件操作" , $($args)*) } };
@@ -1408,6 +1410,7 @@ pub fn variants(id: &str) -> (&'static str, &'static str) { match id {
     "empty_folder_title" => ("当前文件夹为空", "This folder is empty"),
     "empty_scan_failed_hint" => ("请在“加载问题”中查看原因并重试。", "Open Loading issues to see the reason and retry."),
     "empty_scan_failed_title" => ("当前文件夹未能完整读取", "This folder could not be fully read"),
+    "favorites_filter" => ("只看收藏", "Favorites"),
     "file_bytes" => ("文件大小", "File size"),
     "file_exists" => ("同名文件已存在，未覆盖", "Destination exists. Nothing overwritten."),
     "file_options" => ("文件操作", "File actions"),

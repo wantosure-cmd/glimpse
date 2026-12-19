@@ -335,9 +335,10 @@ fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     ui.label(egui::RichText::new(title).strong());
     ui.add_space(5.);
     egui::Frame::new()
-        .fill(RAISED)
-        .corner_radius(super::modern_ui::CARD_RADIUS)
-        .inner_margin(14.)
+        .fill(SURFACE)
+        .stroke(egui::Stroke::new(1.,super::modern_ui::BORDER.gamma_multiply(0.8)))
+        .corner_radius(10)
+        .inner_margin(12.)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             body(ui);
@@ -603,19 +604,20 @@ impl Browser {
     fn cache_settings(&mut self, ui: &mut egui::Ui) {
         use media_browser::ui_text as tr;
         let storage = &mut self.storage;
-        ui.label(tr!(cache_current));
-        ui.add(egui::Label::new(display_path(&storage.cache)).wrap().selectable(true));
+        ui.weak(tr!(cache_current));
+        let path=display_path(&storage.cache);
+        ui.add(egui::Label::new(&path).truncate().selectable(true)).on_hover_text(path);
         if storage.explicit {
             ui.weak(tr!(cache_override));
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.button(tr!(cache_open)).clicked() {
+            if icons::labeled_button(ui,Glyph::Folder,tr!(cache_open),false).clicked() {
                 if let Err(e) = crate::platform::open_folder(&storage.cache) {
                     storage.error = Some(e);
                 }
             }
-            if ui.button(tr!(cache_set)).clicked()
+            if ui.add(egui::Button::new(tr!(cache_set)).fill(ui.visuals().selection.bg_fill)).clicked()
                 && let Some(parent) = rfd::FileDialog::new().set_title(tr!(cache_section)).pick_folder()
                 && let Err(e) = storage.choose(Some(parent))
             {

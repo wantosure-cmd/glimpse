@@ -289,7 +289,7 @@ fn resolve_roots(
             }
         }
     };
-    if excluded.iter().any(|p| view.starts_with(p)) {
+    if excluded.iter().any(|p| view.starts_with(p)) || view.ancestors().any(crate::storage::owned_cache) {
         return Err(crate::ui_text!(msg_c749be3bdb7f).into());
     }
     let tree = old_tree

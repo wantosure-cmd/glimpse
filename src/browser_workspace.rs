@@ -113,6 +113,7 @@ pub(super) enum Command {
     SelectAll,
     Clear,
     Copy,
+    CopyFiles,
     Next,
     Previous,
     Mute,
@@ -235,11 +236,19 @@ fn entries() -> Vec<Entry> {
             icon: Glyph::Close,
         },
         Entry {
+            action: CopyFiles,
+            title: media_browser::ui_text!(copy_files_action),
+            group: media_browser::ui_text!(msg_c11330b85234),
+            aliases: "copy files fuzhi",
+            key: "Ctrl+C",
+            icon: Glyph::Copy,
+        },
+        Entry {
             action: Copy,
             title: media_browser::ui_text!(msg_faa4789ec627),
             group: media_browser::ui_text!(msg_c11330b85234),
             aliases: "copy selected paths fuzhi",
-            key: "Ctrl+C",
+            key: "",
             icon: Glyph::Copy,
         },
         Entry {
@@ -364,7 +373,7 @@ impl Browser {
         if !raw.focused {
             return;
         }
-        let protected = egui::Popup::is_any_open(ctx)
+        let protected = self.actions.modal() || egui::Popup::is_any_open(ctx)
             || self.permanent_prompt.is_some()
             || self.rotation_message.is_some()
             || self.rotation.is_some()
@@ -384,6 +393,14 @@ impl Browser {
                     && !protected
                     && (!ctx.text_edit_focused() || self.workspace.is_open())
                 {
+                    if *key == egui::Key::L && !self.workspace.is_open() && self.detail.is_none() {
+                        if !repeat {
+                            self.path_editing = true;
+                            self.focus_path = true;
+                            ctx.request_repaint();
+                        }
+                        return false;
+                    }
                     if *key == egui::Key::K {
                         if !repeat {
                             if self.workspace.command_open {
@@ -583,11 +600,51 @@ impl Browser {
             }
         }
     }
+    fn cache_settings(&mut self, ui: &mut egui::Ui) {
+        use media_browser::ui_text as tr;
+        let storage = &mut self.storage;
+        ui.label(tr!(cache_current));
+        ui.add(egui::Label::new(display_path(&storage.cache)).wrap().selectable(true));
+        if storage.explicit {
+            ui.weak(tr!(cache_override));
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(tr!(cache_open)).clicked() {
+                if let Err(e) = crate::platform::open_folder(&storage.cache) {
+                    storage.error = Some(e);
+                }
+            }
+            if ui.button(tr!(cache_set)).clicked()
+                && let Some(parent) = rfd::FileDialog::new().set_title(tr!(cache_section)).pick_folder()
+                && let Err(e) = storage.choose(Some(parent))
+            {
+                storage.error = Some(e.to_string());
+            }
+            if ui.add_enabled(storage.custom.is_some() || storage.error.is_some(), egui::Button::new(tr!(cache_auto))).clicked()
+                && let Err(e) = storage.choose(None)
+            {
+                storage.error = Some(e.to_string());
+            }
+        });
+        if storage.fallback {
+            ui.colored_label(super::modern_ui::WARNING, tr!(cache_unavailable));
+        }
+        if storage.pending || storage.fallback {
+            ui.label(if storage.pending {tr!(cache_next)} else {tr!(cache_preferred)});
+            let next = storage.custom.as_deref().map(media_browser::storage::cache_path);
+            ui.add(egui::Label::new(next.as_deref().map(display_path).unwrap_or_else(|| tr!(cache_default).to_owned())).wrap());
+        }
+        if let Some(e) = &storage.error { ui.colored_label(super::modern_ui::WARNING, e); }
+        ui.weak(tr!(cache_note));
+        self.cache_panel.show(ui, storage, &self.thumbnails);
+    }
     fn preferences_page(&mut self, ui: &mut egui::Ui) {
         match self.workspace.category {
             Category::General => {
                 ui.weak(format!("Glimpse {}", env!("CARGO_PKG_VERSION")));
                 self.language_settings(ui);
+                section(ui, media_browser::ui_text!(cache_section), |ui| self.cache_settings(ui));
                 section(ui, media_browser::ui_text!(msg_1bd55f256f49), |ui| {
                     ui.checkbox(&mut self.pinned, media_browser::ui_text!(msg_e775e58960cf));
                     let response = ui.checkbox(
@@ -759,6 +816,7 @@ impl Browser {
                         (media_browser::ui_text!(photo_navigation_keys), "← / →"),
                         (media_browser::ui_text!(video_mute_key), "M"),
                         (media_browser::ui_text!(video_reset_speed_key), "R"),
+                        (media_browser::ui_text!(frame_next), "F"),
                         (media_browser::ui_text!(video_restart_key), "Home"),
                         (
                             media_browser::ui_text!(msg_15de0ec4dcfb),
@@ -808,6 +866,7 @@ impl Browser {
     fn command_enabled(&self, c: Command) -> bool {
         match c {
             Command::Copy => !self.selection.is_empty(),
+            Command::CopyFiles => self.detail.is_some() || !self.selection.is_empty(),
             Command::Next | Command::Previous => self.detail.is_some(),
             Command::Subtitle => self
                 .detail
@@ -1008,13 +1067,12 @@ impl Browser {
                 self.selected_folders.clear();
             }
             Command::Copy => self.copy_selected_paths(),
+            Command::CopyFiles => self.copy_selected_files(false),
             Command::Next | Command::Previous => {
                 if let (Some(v), Some(p)) = (&self.detail, &self.prepared) {
-                    if let Some(id) = view::neighbor(
-                        &p.view.sequence,
-                        v.id,
-                        if c == Command::Next { 1 } else { -1 },
-                    ) {
+                    if let Some(id) = p.position(v.id)
+                        .and_then(|i| i.checked_add_signed(if c == Command::Next { 1 } else { -1 }))
+                        .and_then(|i| p.view.sequence.get(i).copied()) {
                         self.open_detail(id);
                     }
                 }
@@ -1059,7 +1117,10 @@ mod tests {
     fn preferences_compatibility_and_safe_catalog() {
         let v: Appearance = serde_json::from_str("{}").unwrap();
         assert!(!v.compact);
-        assert_eq!(entries().len(), 24);
+        assert_eq!(entries().len(), 25);
+        let bindings: Vec<_> = entries().into_iter().filter(|e| e.key == "Ctrl+C").map(|e|e.action).collect();
+        assert_eq!(bindings, [Command::CopyFiles]);
+        assert!(entries().iter().any(|e|e.action == Command::Copy && e.key.is_empty()));
         assert!(!entries().iter().any(|e| e.title.contains("删除")));
     }
     #[test]

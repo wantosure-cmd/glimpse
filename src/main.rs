@@ -171,8 +171,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     startup_trace::mark("instance_ready");
-    let startup_library = (!p0 && args.iter().any(|s| s == "--startup-overlap-library"))
-        .then(|| browser::StartupLibrary::start(&args));
+    let storage = (!p0).then(|| media_browser::storage::Storage::resolve(&args)).transpose()?;
+    let startup_library = storage.as_ref()
+        .filter(|s| browser::StartupLibrary::should_overlap(&args, &s.cache))
+        .map(|s| browser::StartupLibrary::start(&args, s));
     let args_minimize = args.iter().any(|s| s == "--instance-minimize-after-open");
     let controlled_4k = args.iter().any(|s| s == "--benchmark-scroll")
         && args.iter().any(|s| s == "--benchmark-surface-4k");
@@ -220,7 +222,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let app: Box<dyn eframe::App> = if p0 {
                 Box::new(prototype::Prototype::new(cc, args, started))
             } else {
-                let mut browser = browser::Browser::new(cc, args, started, startup_library);
+                let mut browser = browser::Browser::new(cc, args, started, startup_library, storage.expect("browser storage"));
                 #[cfg(windows)]
                 if let Some(primary) = instance {
                     browser.attach_instance(primary, launch_root, instance_report, args_minimize);

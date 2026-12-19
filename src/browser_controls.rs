@@ -92,13 +92,10 @@ impl Browser {
         let Some(position) = position else {
             return;
         };
-        if let Some(record) = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.files.iter().find(|r| r.id == id))
-        {
-            self.positions
-                .insert(id, (record.file.fingerprint.clone(), position));
+        // The snapshot may already describe a replacement at the same path.
+        // Only the version loaded by this player owns the observed time.
+        if let Some(version) = &self.player_version {
+            self.positions.insert(id, (version.clone(), position));
         }
     }
 
@@ -145,6 +142,9 @@ impl Browser {
                 p.set(key, &value)?;
             }
             p.set("video-rotate", &self.video_turn(record).to_string())?;
+            p.set("audio-delay", "0")?;
+            p.set("sub-delay", "0")?;
+            self.actions.delay = [0;2];
             p.load(&record.file.path)?;
             self.seeks.begin_load(record.id);
             self.seek_flight = None;
@@ -212,12 +212,20 @@ impl Browser {
         }
     }
 
-    fn video_shortcut(&mut self, action: media_browser::shortcuts::VideoShortcut) {
+    pub(super) fn video_shortcut(&mut self, action: media_browser::shortcuts::VideoShortcut) {
         use media_browser::shortcuts::{VideoShortcut as Key, normalized_speed};
         let Some(player) = self.player.clone() else { return; };
         let result: Result<String, String> = (|| {
             match action {
                 Key::Seek(seconds) => { self.request_seek(seconds, false); return Ok(self.status.clone()); }
+                Key::Frame => {
+                    let p = player.lock().unwrap();
+                    if !p.ready() || self.resume_starting || self.seek_flight.is_some() { return Ok(self.status.clone()); }
+                    p.set("pause", "yes")?;
+                    p.cmd(&["frame-step"])?;
+                    self.presentation.playing = false;
+                    Ok(media_browser::ui_text!(frame_next).into())
+                }
                 Key::Restart => {
                     self.resume_pending = None; self.resume_starting = false; self.restore_flight = false;
                     self.resume_pause_override = None; self.seek_flight = None; self.seeks.cancel();
@@ -451,7 +459,7 @@ impl Browser {
         self.was_focused = raw.focused;
         self.routed_zoom = 0.;
         let mut pointer = ctx.input(|i| i.pointer.hover_pos());
-        let blocked = self.workspace.is_open()
+        let mut blocked = self.actions.modal() || self.workspace.is_open()
             || self.features.cleanup_blocks_input()
             || !raw.focused
             || ctx.text_edit_focused()
@@ -512,6 +520,10 @@ impl Browser {
                     }
                 }
             }
+            if !blocked && matches!(&event,egui::Event::Key{key:egui::Key::F2,pressed:true,modifiers,..} if modifiers.is_none()) {
+                if first_key { self.rename_current(); blocked = self.actions.modal(); }
+                continue;
+            }
             if !blocked && matches!(&event,egui::Event::Key{key:egui::Key::D,pressed:true,modifiers,..} if (modifiers.ctrl || modifiers.command) && !modifiers.alt && !modifiers.shift) {
                 if first_key {self.favorite_shortcut();}continue;
             }
@@ -567,9 +579,8 @@ impl Browser {
                             if let Some(path) = self.selected_folders.iter().next().cloned() {
                                 self.schedule_folder_delete(&path);
                             }
-                        } else {
-                            self.begin_trash();
                         }
+                        self.begin_trash();
                     }
                     continue;
                 }
@@ -584,7 +595,7 @@ impl Browser {
                     })
                     .unwrap_or(false)
             });
-            if self.detail.is_some() && !image_detail && !blocked && !self.control_focused {
+            if self.detail.is_some() && !image_detail && !blocked && (!self.control_focused || matches!(&event,egui::Event::Key{key:egui::Key::F,..})) {
                 if let egui::Event::Key { key, modifiers, pressed: true, .. } = &event {
                     if let Some(action) = media_browser::shortcuts::video_shortcut(*key, *modifiers) {
                         let continuous = matches!(action, media_browser::shortcuts::VideoShortcut::Seek(_)

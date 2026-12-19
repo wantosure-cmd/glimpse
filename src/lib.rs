@@ -15,6 +15,7 @@ pub mod places;
 pub mod playback_control;
 pub mod prepare;
 pub mod scanner;
+pub mod storage;
 pub mod shortcuts;
 pub mod subtitles;
 pub mod telemetry;

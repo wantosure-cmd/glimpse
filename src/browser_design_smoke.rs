@@ -767,7 +767,7 @@ impl DesignSmoke {
                     .find(|m| m.file.kind == MediaKind::Image)
                     .unwrap()
                     .clone();
-                b.features.favorites.paths.insert(image.file.path);
+                Arc::make_mut(&mut b.features.favorites).paths.insert(image.file.path);
                 b.open_detail(image.id);
                 b.detail.as_mut().unwrap().zoom = 3.;
                 None
@@ -1215,7 +1215,7 @@ impl DesignSmoke {
         let ready=b.player.as_ref().is_some_and(|p|p.lock().unwrap().has_presented_frame());
         // Screenshot commands complete on a later native frame. Hold each state
         // before injecting the next click/key or resizing the OS window.
-        // Fullscreen now reveals transport on activity; inspect the idle canvas
+        // Inspect persistent transport and hidden navigation on the idle canvas
         // only after the real inactivity delay, retaining the existing checks.
         if matches!(self.phase,3|7) && b.video_fullscreen_activity.elapsed()<Duration::from_millis(2200) {return;}
         let capture_name=match self.phase {
@@ -1257,9 +1257,9 @@ impl DesignSmoke {
             3=>{
                 if !ctx.input(|i|i.viewport().fullscreen==Some(true)) {return;}
                 if b.video_fullscreen.is_none() || b.detail_layout.canvas.is_none_or(|r|(r.size()-screen.size()).length()>1.)
-                    || b.detail_layout.transport.is_some() || b.detail_layout.strip.is_some() || b.detail_layout.header.is_some()
+                    || b.detail_layout.seek.is_none() || b.detail_layout.strip.is_some() || b.detail_layout.header.is_some()
                     || b.detail_layout.fullscreen_button.is_some() || !b.detail_layout.arrows.is_empty() {
-                    Some("Video fullscreen still reserves chrome or fails to hide idle overlays")
+                    Some("Video fullscreen canvas, persistent seek or idle overlays are incorrect")
                 }else {self.key(egui::Key::Space,false);None}
             }
             4=>{

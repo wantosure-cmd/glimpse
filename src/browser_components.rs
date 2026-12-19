@@ -2,12 +2,13 @@
 use super::*;
 
 pub(super) const PRIMARY: Color32 = Color32::from_rgb(177, 160, 231);
-pub(super) const CANVAS: Color32 = Color32::from_rgb(19, 20, 23);
-pub(super) const SURFACE: Color32 = Color32::from_rgb(26, 27, 31);
-pub(super) const RAISED: Color32 = Color32::from_rgb(32, 33, 38);
-pub(super) const BORDER: Color32 = Color32::from_rgb(49, 50, 57);
-pub(super) const MUTED: Color32 = Color32::from_rgb(145, 147, 158);
-pub(super) const TEXT: Color32 = Color32::from_rgb(225, 226, 233);
+pub(super) const CANVAS: Color32 = Color32::from_rgb(15, 17, 22);
+pub(super) const CHROME: Color32 = Color32::from_rgb(21, 24, 31);
+pub(super) const SURFACE: Color32 = Color32::from_rgb(24, 27, 34);
+pub(super) const RAISED: Color32 = Color32::from_rgb(33, 37, 46);
+pub(super) const BORDER: Color32 = Color32::from_rgb(55, 60, 73);
+pub(super) const MUTED: Color32 = Color32::from_rgb(161, 168, 184);
+pub(super) const TEXT: Color32 = Color32::from_rgb(234, 237, 245);
 pub(super) const DANGER: Color32 = Color32::from_rgb(232, 139, 146);
 pub(super) const WARNING: Color32 = Color32::from_rgb(211, 183, 122);
 pub(super) const OVERLAY: Color32 = Color32::from_rgba_premultiplied(22, 23, 26, 230);
@@ -45,13 +46,13 @@ pub(super) fn overlay_frame() -> egui::Frame {
         .inner_margin(egui::Margin::symmetric(8, 4))
 }
 pub(super) fn toolbar_divider(ui: &mut egui::Ui) {
-    ui.add_space(4.);
+    ui.add_space(1.);
     let (r, _) = ui.allocate_exact_size(egui::vec2(1., 14.), egui::Sense::hover());
     ui.painter().line_segment(
         [r.center_top(), r.center_bottom()],
         egui::Stroke::new(STROKE, BORDER),
     );
-    ui.add_space(4.);
+    ui.add_space(1.);
 }
 pub(super) fn quiet_button(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
     ui.add(egui::Button::new(text))

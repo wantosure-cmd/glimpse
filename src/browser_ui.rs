@@ -116,6 +116,7 @@ pub(super) fn apply_preferences(ctx: &egui::Context, prefs: &super::workspace_ui
     style.spacing.item_spacing = egui::vec2(8., if prefs.compact { 3. } else { 6. });
     style.spacing.button_padding = egui::vec2(7., if prefs.compact { 2. } else { 4. });
     style.spacing.interact_size.y = if prefs.compact { 24. } else { 28. };
+    style.spacing.scroll.bar_width = 9.;
     style.spacing.slider_width = 96.;
     style.spacing.slider_rail_height = 3.;
     style.visuals.handle_shape = egui::style::HandleShape::Circle;
@@ -244,6 +245,245 @@ impl Browser {
                 }
             });
     }
+    fn media_filters(&mut self, ui: &mut egui::Ui, controls_width: f32) {
+        use super::icons::Glyph;
+        let options = [
+            (MediaFilter::All, media_browser::ui_text!(msg_2ee2a6e9a382), None),
+            (MediaFilter::Images, media_browser::ui_text!(msg_d24c10d37db0), Some(Glyph::Photo)),
+            (MediaFilter::Videos, media_browser::ui_text!(msg_c20f7618d330), Some(Glyph::Video)),
+        ];
+        let wide = controls_width > 320.;
+        let w = (controls_width - 59.).clamp(105., if wide { 224. } else { 168. });
+        let (rail, _) = ui.allocate_exact_size(egui::vec2(w, 28.), egui::Sense::hover());
+        ui.painter().rect_filled(rail, 8., CANVAS);
+        ui.painter().rect_stroke(rail, 8., egui::Stroke::new(1., BORDER), egui::StrokeKind::Inside);
+        let inner = rail.shrink(2.);
+        let mut x = inner.left();
+        for (i, (filter, label, icon)) in options.into_iter().enumerate() {
+            let fraction = if wide { [0.34, 0.33, 0.33] } else { [0.42, 0.29, 0.29] };
+            let r = Rect::from_min_size(egui::pos2(x, inner.top()), egui::vec2(inner.width()*fraction[i],inner.height()));
+            x = r.right();
+            let response = ui.interact(r, ui.scope_id().with(("media-kind", i)), egui::Sense::click());
+            if response.clicked() { self.settings.filter = filter; }
+            let selected = self.settings.filter == filter;
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+            if i == 0 {
+                if let Some(smoke) = &mut self.design_smoke { smoke.toolbar_filter = Some(r); }
+            }
+            let accent = ui.visuals().selection.stroke.color;
+            if selected || response.hovered() || response.has_focus() {
+                ui.painter().rect_filled(r, 6., if selected { accent.gamma_multiply(0.27) } else { RAISED });
+            }
+            if response.has_focus() {
+                ui.painter().rect_stroke(r, 6., ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+            }
+            let color = if selected { accent } else if response.hovered() { TEXT } else { MUTED };
+            let text = ui.painter().layout_no_wrap(label.into(), egui::FontId::proportional(12.), color);
+            let gap = if wide && icon.is_some() && r.width() >= text.size().x+22. { 18. } else { 0. };
+            let only_icon = icon.is_some() && r.width() < text.size().x+2.;
+            let left = r.center().x - (text.size().x+gap)*0.5;
+            if let Some(glyph) = icon.filter(|_| gap > 0. || only_icon) {
+                let center = if only_icon { r.center() } else { egui::pos2(left+7.,r.center().y) };
+                icons::paint_sized(ui.painter(), Rect::from_center_size(center, egui::Vec2::splat(14.)),glyph,color,14.);
+            }
+            if !only_icon {
+                ui.painter().with_clip_rect(r).galley(egui::pos2(left+gap,r.center().y-text.size().y*0.5), text,color);
+            }
+            response.on_hover_text(label);
+        }
+    }
+
+    fn browse_options(&mut self, ui: &mut egui::Ui, old: ViewSettings, split: bool) {
+        use super::icons::{icon_button, Glyph};
+        if !split { toolbar_divider(ui); }
+        let mini = split && ui.available_width() < 580.;
+        self.favorites_toolbar(ui, mini);
+        if !mini { toolbar_divider(ui); }
+        if let Some(smoke)=self.design_smoke.as_mut() {smoke.sort_options.clear();}
+        let sort_combo=egui::ComboBox::from_id_salt("sort")
+            .width(if mini { 72. } else { 82. })
+            .selected_text(match self.settings.sort {
+                SortField::Folder => media_browser::ui_text!(folder_sort_label),
+                SortField::Name => media_browser::ui_text!(msg_a6e48adc26d6),
+                SortField::Modified => {
+                    media_browser::ui_text!(msg_257bbcc44c83)
+                }
+                SortField::Size => media_browser::ui_text!(msg_b9bf6916437a),
+            })
+            .show_ui(ui, |ui| {
+                let name=ui.selectable_value(
+                    &mut self.settings.sort,
+                    SortField::Name,
+                    media_browser::ui_text!(msg_a6e48adc26d6),
+                );
+                let modified=ui.selectable_value(
+                    &mut self.settings.sort,
+                    SortField::Modified,
+                    media_browser::ui_text!(msg_257bbcc44c83),
+                );
+                let size=ui.selectable_value(
+                    &mut self.settings.sort,
+                    SortField::Size,
+                    media_browser::ui_text!(msg_b9bf6916437a),
+                );
+                let folder=ui.selectable_value(&mut self.settings.sort,SortField::Folder,media_browser::ui_text!(folder_sort_label)).on_hover_text(media_browser::ui_text!(folder_sort_hint));
+                if folder.clicked(){self.settings.descending=false;}
+                if let Some(smoke)=self.design_smoke.as_mut() {
+                    smoke.sort_options=vec![(SortField::Name,name.rect),(SortField::Modified,modified.rect),(SortField::Size,size.rect),(SortField::Folder,folder.rect)];
+                }
+            });
+        let direction = if self.settings.sort == SortField::Folder {
+            media_browser::ui_text!(folder_sort_fixed)
+        } else if self.settings.descending {
+            media_browser::ui_text!(msg_4b77c3546823)
+        } else {
+            media_browser::ui_text!(msg_ca715c0d8d83)
+        };
+        let reverse = ui.add_enabled_ui(self.settings.sort != SortField::Folder, |ui| {
+            if mini {
+                icons::compact_icon_button(ui, if self.settings.descending { Glyph::ArrowDown } else { Glyph::Up }, direction)
+            } else {
+                ui.button(direction)
+            }
+        }).inner.on_disabled_hover_text(media_browser::ui_text!(folder_sort_hint));
+        if let Some(smoke)=self.design_smoke.as_mut() {
+            smoke.sort_combo=Some(sort_combo.response.rect);
+            smoke.reverse_sort=Some(reverse.rect);
+        }
+        if reverse.clicked() {
+            self.settings.descending = !self.settings.descending;
+        }
+        let group = media_browser::ui_text!(msg_4bd9567589ed);
+        ui.checkbox(&mut self.settings.type_groups, group);
+        if mini {
+            ui.spacing_mut().slider_width = 52.;
+        } else {
+            toolbar_divider(ui);
+            ui.weak(media_browser::ui_text!(msg_a623478771b1));
+        }
+        let mut scale = media_browser::layout::preview_scale(self.target_width);
+        let size = ui.add(super::modern_ui::QuietSlider(
+            egui::Slider::new(&mut scale, 0.0..=1.0).show_value(false),
+        ));
+        if size.changed() {
+            self.target_width = media_browser::layout::preview_width(scale)
+                .min(media_browser::layout::MAX_PREVIEW_WIDTH);
+        }
+        self.preview_size_rect = Some(size.rect);
+        size.clone().on_hover_text(media_browser::ui_text!(msg_a623478771b1));
+        if old != self.settings || size.changed() {
+            if old.filter != self.settings.filter {
+                self.selection.clear();
+                self.selection_anchor = None;
+            }
+            self.prepare_dirty = true;
+            self.prepare_after = Instant::now() + Duration::from_millis(80);
+            ui.ctx().request_repaint_after(Duration::from_millis(80));
+        }
+        if !mini { toolbar_divider(ui); }
+        let label = if self.selection.is_empty() {
+            media_browser::ui_text!(msg_3a5040b68abf)
+        } else {
+            media_browser::ui_text!(msg_74966e20df2e)
+        };
+        let select = if mini { icon_button(ui, Glyph::Select, label) } else { ui.button(label) };
+        if select.clicked() {
+            if self.selection.is_empty() {
+                self.select_all();
+            } else {
+                self.selection.clear();
+            }
+        }
+        if !self.selection.is_empty() {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(media_browser::ui_format!(
+                        msg_1c63eccd9001,
+                        self.selection.len()
+                    ))
+                    .color(self.workspace.appearance.accent()),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend),
+            );
+            if icon_button(
+                ui,
+                Glyph::Rotate,
+                media_browser::ui_text!(msg_9bd6e93b350e),
+            )
+            .on_hover_ui(|ui| {if self.selection.len()>1{ui.label(self.rotation_label(true,None));}})
+            .clicked()
+            {
+                self.begin_rotation(true, None);
+            }
+        }
+    }
+
+    fn location_control(&mut self, ui: &mut egui::Ui, width: f32) {
+        if self.path_editing {
+            let response = ui.add_sized([width, 28.], egui::TextEdit::singleline(&mut self.root_text)
+                .hint_text(media_browser::ui_text!(msg_5ca8c9fcb6ec)));
+            if std::mem::take(&mut self.focus_path) {
+                response.request_focus();
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
+                    let range = egui::text::CCursorRange::two(egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(self.root_text.chars().count()));
+                    state.cursor.set_char_range(Some(range));
+                    state.store(ui.ctx(), response.id);
+                }
+            } else if response.lost_focus() {
+                self.path_editing = false;
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.root_text.trim().is_empty() {
+                    self.navigate(PathBuf::from(self.root_text.trim()), false);
+                } else {
+                    self.root_text = self.watch_root.as_deref().map(display_path).unwrap_or_default();
+                }
+            }
+            return;
+        }
+        let (r, response) = ui.allocate_exact_size(egui::vec2(width, 28.), egui::Sense::click());
+        let accent = ui.visuals().selection.stroke.color;
+        let p = ui.painter();
+        p.rect_filled(r, 8., if response.hovered() { RAISED } else { CANVAS });
+        p.rect_stroke(r, 8., egui::Stroke::new(1., if response.has_focus() { accent } else { BORDER }),
+            egui::StrokeKind::Inside);
+        icons::paint_sized(p, Rect::from_center_size(r.left_center()+egui::vec2(16.,0.),egui::Vec2::splat(16.)),
+            icons::Glyph::Folder, accent, 15.);
+        let label = self.watch_root.as_ref().map(|path| display_path(path))
+            .unwrap_or_else(|| media_browser::ui_text!(msg_4c19b190fb39).into());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+        let hint = width > 330.;
+        let content = Rect::from_min_max(r.min + egui::vec2(32., 0.),
+            r.max - egui::vec2(if hint { 60. } else { 8. }, 0.));
+        let font = egui::FontId::proportional(13.);
+        let mut line = p.layout_no_wrap(label.clone(), font.clone(), TEXT);
+        if line.size().x > content.width() {
+            if let Some(path) = self.watch_root.as_deref() {
+                if let Some(name) = path.file_name() {
+                    let name = name.to_string_lossy();
+                    let parent = path.parent().and_then(Path::file_name);
+                    let short = parent.map(|part| format!("…  /  {}  /  {name}", part.to_string_lossy()));
+                    line = short.map(|s| p.layout_no_wrap(s, font.clone(), TEXT))
+                        .filter(|g| g.size().x <= content.width())
+                        .unwrap_or_else(|| p.layout_no_wrap(format!("…  /  {name}"), font.clone(), TEXT));
+                }
+            }
+        }
+        if content.width() > 0. {
+            let x = (content.right() - line.size().x).min(content.left());
+            p.with_clip_rect(content).galley(egui::pos2(x, content.center().y-line.size().y*0.5), line, TEXT);
+        }
+        if hint {
+            let key = Rect::from_center_size(r.right_center()-egui::vec2(29.,0.), egui::vec2(44.,18.));
+            p.rect_filled(key, 4., RAISED);
+            p.text(key.center(), egui::Align2::CENTER_CENTER, "Ctrl+L", egui::FontId::proportional(10.), MUTED);
+        }
+        if let Some(smoke) = &mut self.presentation_smoke { smoke.path = Some(r); }
+        if response.on_hover_cursor(egui::CursorIcon::Text).on_hover_text(label).clicked() {
+            self.path_editing = true;
+            self.focus_path = true;
+        }
+    }
+
     pub(super) fn modern_toolbar(&mut self, ui: &mut egui::Ui) {
         use super::icons::{icon_button, Glyph};
         egui::Frame::new()
@@ -280,16 +520,19 @@ impl Browser {
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                 }
+                let width = ui.available_width();
+                let split = width < 974. || (media_browser::ui_text::english() && width < 1080.);
+                ui.spacing_mut().item_spacing.x = if width < 620. { 3. } else { 6. };
                 ui.horizontal(|ui| {
                     let (brand, response) =
                         ui.allocate_exact_size(egui::vec2(26., 26.), egui::Sense::hover());
                     media_browser::branding::paint(ui.painter(), brand);
                     response.on_hover_text(media_browser::branding::NAME);
+                    if width > 520. {
                     let brand = ui.add(
                         egui::Label::new(
                             egui::RichText::new(media_browser::ui_text!(msg_76be2a32c205))
-                                .size(16.)
-                                .italics(),
+                                .size(15.).strong(),
                         )
                         .sense(egui::Sense::click_and_drag()),
                     );
@@ -303,6 +546,10 @@ impl Browser {
                         let max = ui.input(|i| i.viewport().maximized == Some(true));
                         ui.ctx()
                             .send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+                    }
+                    toolbar_divider(ui);
+                    } else if let Some(smoke) = &mut self.design_smoke {
+                        smoke.toolbar_brand = Some(brand);
                     }
                     ui.add_enabled_ui(self.history.can_back(), |ui| {
                         if icon_button(ui, Glyph::Left, media_browser::ui_text!(msg_ca034d13c48a))
@@ -331,38 +578,8 @@ impl Browser {
                         }
                     }
                     ui.add_space(5.);
-                    let path_width = (ui.available_width() - 132.).clamp(60., 420.);
-                    if self.path_editing {
-                        let edit = ui.add_sized(
-                            [path_width, 28.],
-                            egui::TextEdit::singleline(&mut self.root_text)
-                                .hint_text(media_browser::ui_text!(msg_5ca8c9fcb6ec)),
-                        );
-                        if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            self.path_editing = false;
-                            self.navigate(PathBuf::from(&self.root_text), false);
-                        }
-                    } else {
-                        let name = self
-                            .watch_root
-                            .as_ref()
-                            .map(|p| display_path(p))
-                            .unwrap_or_else(|| media_browser::ui_text!(msg_4c19b190fb39).into());
-                        let r = ui.add_sized(
-                            [path_width, 28.],
-                            egui::Button::new(
-                                egui::RichText::new(name).color(Color32::from_gray(197)),
-                            )
-                            .frame(false)
-                            .truncate(),
-                        );
-                        if let Some(smoke) = &mut self.presentation_smoke {
-                            smoke.path = Some(r.rect);
-                        }
-                        if r.on_hover_text(&self.root_text).clicked() {
-                            self.path_editing = true;
-                        }
-                    }
+                    let path_width = (ui.available_width() - 128.).clamp(40., 540.);
+                    self.location_control(ui, path_width);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let close = self.window_close_button(ui);
                         if let Some(smoke) = &mut self.design_smoke {
@@ -398,7 +615,8 @@ impl Browser {
                         }
                     });
                 });
-                ui.add_space(3.);
+                ui.add_space(2.);
+                let before = self.settings.clone();
                 // Keep folder actions and settings together at the right of
                 // row two. The central browsing controls can wrap independently.
                 ui.horizontal_top(|ui| {
@@ -429,134 +647,8 @@ impl Browser {
                                 self.outside_since = None;
                             }
                             toolbar_divider(ui);
-                            let old = self.settings.clone();
-                            for (filter, label) in [
-                                (MediaFilter::All, media_browser::ui_text!(msg_2ee2a6e9a382)),
-                                (
-                                    MediaFilter::Images,
-                                    media_browser::ui_text!(msg_d24c10d37db0),
-                                ),
-                                (
-                                    MediaFilter::Videos,
-                                    media_browser::ui_text!(msg_c20f7618d330),
-                                ),
-                            ] {
-                                let response =
-                                    ui.selectable_value(&mut self.settings.filter, filter, label);
-                                if filter == MediaFilter::All {
-                                    if let Some(smoke) = &mut self.design_smoke {
-                                        smoke.toolbar_filter = Some(response.rect);
-                                    }
-                                }
-                            }
-                            toolbar_divider(ui);
-                            self.favorites_toolbar(ui);
-                            toolbar_divider(ui);
-                            if let Some(smoke)=self.design_smoke.as_mut() {smoke.sort_options.clear();}
-                            let sort_combo=egui::ComboBox::from_id_salt("sort")
-                                .width(82.)
-                                .selected_text(match self.settings.sort {
-                                    SortField::Folder => media_browser::ui_text!(folder_sort_label),
-                                    SortField::Name => media_browser::ui_text!(msg_a6e48adc26d6),
-                                    SortField::Modified => {
-                                        media_browser::ui_text!(msg_257bbcc44c83)
-                                    }
-                                    SortField::Size => media_browser::ui_text!(msg_b9bf6916437a),
-                                })
-                                .show_ui(ui, |ui| {
-                                    let name=ui.selectable_value(
-                                        &mut self.settings.sort,
-                                        SortField::Name,
-                                        media_browser::ui_text!(msg_a6e48adc26d6),
-                                    );
-                                    let modified=ui.selectable_value(
-                                        &mut self.settings.sort,
-                                        SortField::Modified,
-                                        media_browser::ui_text!(msg_257bbcc44c83),
-                                    );
-                                    let size=ui.selectable_value(
-                                        &mut self.settings.sort,
-                                        SortField::Size,
-                                        media_browser::ui_text!(msg_b9bf6916437a),
-                                    );
-                                    let folder=ui.selectable_value(&mut self.settings.sort,SortField::Folder,media_browser::ui_text!(folder_sort_label)).on_hover_text(media_browser::ui_text!(folder_sort_hint));
-                                    if folder.clicked(){self.settings.descending=false;}
-                                    if let Some(smoke)=self.design_smoke.as_mut() {
-                                        smoke.sort_options=vec![(SortField::Name,name.rect),(SortField::Modified,modified.rect),(SortField::Size,size.rect),(SortField::Folder,folder.rect)];
-                                    }
-                                });
-                            let reverse=ui.add_enabled(self.settings.sort!=SortField::Folder,egui::Button::new(if self.settings.sort==SortField::Folder {media_browser::ui_text!(folder_sort_fixed)} else if self.settings.descending {
-                                    media_browser::ui_text!(msg_4b77c3546823)
-                                } else {
-                                    media_browser::ui_text!(msg_ca715c0d8d83)
-                                })).on_disabled_hover_text(media_browser::ui_text!(folder_sort_hint));
-                            if let Some(smoke)=self.design_smoke.as_mut() {
-                                smoke.sort_combo=Some(sort_combo.response.rect);
-                                smoke.reverse_sort=Some(reverse.rect);
-                            }
-                            if reverse.clicked() {
-                                self.settings.descending = !self.settings.descending;
-                            }
-                            ui.checkbox(
-                                &mut self.settings.type_groups,
-                                media_browser::ui_text!(msg_4bd9567589ed),
-                            );
-                            toolbar_divider(ui);
-                            ui.weak(media_browser::ui_text!(msg_a623478771b1));
-                            let mut scale = media_browser::layout::preview_scale(self.target_width);
-                            let size = ui.add(super::modern_ui::QuietSlider(
-                                egui::Slider::new(&mut scale, 0.0..=1.0).show_value(false),
-                            ));
-                            if size.changed() {
-                                self.target_width = media_browser::layout::preview_width(scale)
-                                    .min(media_browser::layout::MAX_PREVIEW_WIDTH);
-                            }
-                            self.preview_size_rect = Some(size.rect);
-                            if old != self.settings || size.changed() {
-                                if old.filter != self.settings.filter {
-                                    self.selection.clear();
-                                    self.selection_anchor = None;
-                                }
-                                self.prepare_dirty = true;
-                                self.prepare_after = Instant::now() + Duration::from_millis(80);
-                                ui.ctx().request_repaint_after(Duration::from_millis(80));
-                            }
-                            toolbar_divider(ui);
-                            if ui
-                                .button(if self.selection.is_empty() {
-                                    media_browser::ui_text!(msg_3a5040b68abf)
-                                } else {
-                                    media_browser::ui_text!(msg_74966e20df2e)
-                                })
-                                .clicked()
-                            {
-                                if self.selection.is_empty() {
-                                    self.select_all();
-                                } else {
-                                    self.selection.clear();
-                                }
-                            }
-                            if !self.selection.is_empty() {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(media_browser::ui_format!(
-                                            msg_1c63eccd9001,
-                                            self.selection.len()
-                                        ))
-                                        .color(self.workspace.appearance.accent()),
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                );
-                                if icon_button(
-                                    ui,
-                                    Glyph::Rotate,
-                                    media_browser::ui_text!(msg_9bd6e93b350e),
-                                )
-                                .clicked()
-                                {
-                                    self.begin_rotation(true, None);
-                                }
-                            }
+                            self.media_filters(ui, controls_width);
+                            if !split { self.browse_options(ui, before.clone(), false); }
                         },
                     );
                     ui.allocate_ui_with_layout(
@@ -610,6 +702,13 @@ impl Browser {
                         },
                     );
                 });
+                if split {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = if width < 580. { 3. } else { 5. };
+                        ui.spacing_mut().slider_width = 76.;
+                        self.browse_options(ui, before, true);
+                    });
+                }
             });
     }
     pub(super) fn select_all(&mut self) {
@@ -622,8 +721,8 @@ impl Browser {
         if range {
             if let (Some(anchor), Some(p)) = (self.selection_anchor, &self.prepared) {
                 if let (Some(a), Some(b)) = (
-                    p.view.sequence.iter().position(|i| *i == anchor),
-                    p.view.sequence.iter().position(|i| *i == id),
+                    p.position(anchor),
+                    p.position(id),
                 ) {
                     self.selection
                         .extend(p.view.sequence[a.min(b)..=a.max(b)].iter().copied());
@@ -656,6 +755,7 @@ impl Browser {
     pub(super) fn media_menu(&mut self, ui: &mut egui::Ui, record: &MediaRecord) {
         quiet_menu(ui);
         self.favorite_menu(ui, &record.file.path);
+        self.file_menu(ui,record);
         ui.set_min_width(230.);
         ui.add(
             egui::Label::new(
@@ -691,7 +791,7 @@ impl Browser {
             };
             if ui
                 .add(
-                    modern_ui::MenuAction::new(media_browser::ui_text!(msg_bf663a9d7f0c))
+                    modern_ui::MenuAction::new(self.rotation_label(true,target))
                         .icon(icons::Glyph::Rotate),
                 )
                 .clicked()
@@ -701,7 +801,7 @@ impl Browser {
             }
             if ui
                 .add(
-                    modern_ui::MenuAction::new(media_browser::ui_text!(msg_391cbaf3d139))
+                    modern_ui::MenuAction::new(self.rotation_label(false,target))
                         .icon(icons::Glyph::RotateLeft),
                 )
                 .clicked()

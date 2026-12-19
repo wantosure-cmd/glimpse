@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VideoShortcut {
-    Seek(f64), Volume(f32), Speed(f64), ResetSpeed, ToggleMute, Restart,
+    Seek(f64), Volume(f32), Speed(f64), ResetSpeed, ToggleMute, Restart, Frame,
 }
 pub fn video_shortcut(key: Key, modifiers: Modifiers) -> Option<VideoShortcut> {
     if modifiers.alt || modifiers.shift || modifiers.mac_cmd { return None; }
@@ -20,6 +20,7 @@ pub fn video_shortcut(key: Key, modifiers: Modifiers) -> Option<VideoShortcut> {
         Key::ArrowRight => Some(VideoShortcut::Seek(5.)),
         Key::ArrowUp => Some(VideoShortcut::Volume(5.)),
         Key::ArrowDown => Some(VideoShortcut::Volume(-5.)),
+        Key::F => Some(VideoShortcut::Frame),
         Key::M => Some(VideoShortcut::ToggleMute),
         Key::R => Some(VideoShortcut::ResetSpeed),
         Key::Home => Some(VideoShortcut::Restart),

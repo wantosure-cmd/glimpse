@@ -53,7 +53,7 @@ for name,aspect in [('video-fullscreen-landscape',426/240),('video-fullscreen-po
         work_rect=native['work'];assert native['transition_rects']
         assert all(r[2]-r[0]>=work_rect[2]-work_rect[0]-2 and r[3]-r[1]>=work_rect[3]-work_rect[1]-2 for r in native['transition_rects']),native
     assert native['exstyle'] & 0x00020201 == 0,native
-    assert row['video_fullscreen'] and row['os_fullscreen'] is True and row['strip'] is None and row['transport'] is None
+    assert row['video_fullscreen'] and row['os_fullscreen'] is True and row['strip'] is None and row['transport'] is not None and row['seek'] is not None
     assert all(abs(a-b)<0.1 for a,b in zip(canvas,screen)),(canvas,screen)
     rect=row['video_region'];assert abs(rect[2]/rect[3]-aspect)<0.002,rect
 assert rows['video-fullscreen-landscape']['fullscreen_button'] is None

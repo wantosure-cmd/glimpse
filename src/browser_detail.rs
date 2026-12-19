@@ -28,6 +28,7 @@ pub(super) struct DetailLayout {
     current_image_bytes: usize,
     pub seek: Option<Rect>,
     pub volume: Option<Rect>,
+    pub speed: Option<Rect>,
     pub play_pause: Option<Rect>,
     pub mute: Option<Rect>,
     pub expand: Option<Rect>,
@@ -120,7 +121,8 @@ impl Browser {
                     })
                     .fold(0_f32, f32::max)
                     + 4.;
-                let seek_width = (ui.available_width()
+                let speed_width = if compact { 0. } else { 54. + ui.spacing().item_spacing.x };
+                let seek_width = (ui.available_width() - speed_width
                     - 3. * 20.
                     - 2. * time_width
                     - volume_width
@@ -177,6 +179,14 @@ impl Browser {
                     ),
                 );
                 self.detail_layout.seek = Some(seek.rect);
+                if seek.hovered() && !seek.dragged() && duration > 0. && p.ready() && self.player_media == Some(id) {
+                    if let Some(prepared) = &self.prepared {
+                        if let Some(i) = prepared.lookup.get(&id) {
+                            let record = &prepared.snapshot.files[*i];
+                            self.preview.show(ui, &seek, duration, self.generation, record, self.video_turn(record));
+                        }
+                    }
+                }
                 self.control_regions.push(seek.rect);
                 self.control_focused |= seek.has_focus();
                 if seek.changed() {
@@ -225,8 +235,22 @@ impl Browser {
                         msg_f1c807b2b743,
                         self.volume
                     ));
-                if volume_response.changed() {
+                if volume_response.double_clicked() { self.volume = 100.; }
+                if volume_response.changed() || volume_response.double_clicked() {
                     let _ = p.set("volume", &format!("{:.1}", self.volume));
+                }
+                if !compact {
+                    // Keep the same 20-point row as the transport icons regardless of menu padding.
+                    let (rect, button) = ui.allocate_exact_size(egui::vec2(54.,20.),egui::Sense::click());
+                    let rate = format!("{:.2}×", self.playback_speed);
+                    button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button,ui.is_enabled(),&rate));
+                    let fill = if button.hovered() || button.has_focus() {modern_ui::RAISED} else {modern_ui::SURFACE};
+                    ui.painter().rect_filled(rect,modern_ui::CONTROL_RADIUS,fill);
+                    ui.painter().text(rect.center(),egui::Align2::CENTER_CENTER,rate,
+                        egui::FontId::proportional(12.),modern_ui::TEXT);
+                    self.detail_layout.speed=Some(rect);
+                    self.control_regions.push(rect);
+                    egui::Popup::menu(&button).show(|ui|self.play_fields(ui));
                 }
                 let expand = modern_ui::tracked_transport_icon(
                     ui,
@@ -240,6 +264,8 @@ impl Browser {
                     self.toggle_video_fullscreen();
                 }
             });
+            drop(p);
+            self.apply_options();
             self.detail_layout.transport = Some(controls.response.rect);
             self.control_regions.push(controls.response.rect);
         }
@@ -251,10 +277,12 @@ impl Browser {
             self.video_fullscreen_activity=Instant::now();
         }
         let popup=egui::Popup::is_any_open(ctx) || self.workspace.is_open();
-        let using_transport=record.file.kind==MediaKind::Video && ctx.input(|i|
-            i.pointer.hover_pos().is_some_and(|p|transport_rect.contains(p)) || i.pointer.any_down());
-        let chrome=popup || using_transport || self.video_fullscreen_activity.elapsed()<Duration::from_secs(2);
-        if chrome && !using_transport && !popup {ctx.request_repaint_after(Duration::from_secs(2).saturating_sub(self.video_fullscreen_activity.elapsed()).max(Duration::from_millis(30)));}
+        let idle_after = Duration::from_secs(2);
+        let elapsed = self.video_fullscreen_activity.elapsed();
+        let chrome = elapsed < idle_after;
+        if chrome {
+            ctx.request_repaint_after(idle_after.saturating_sub(elapsed));
+        }
         let mut next=None;let mut close=false;let mut slider_seek=None;let mut toggle_pause=false;
         egui::Modal::new(egui::Id::unique("fullscreen-video"))
             .area(egui::Area::new(egui::Id::unique("fullscreen-video-surface")).order(egui::Order::Foreground).fixed_pos(screen.min).constrain(false).sense(egui::Sense::hover()))
@@ -278,7 +306,7 @@ impl Browser {
                     self.detail_navigation(ui,canvas,canvas.center().y,viewer.id,prepared,&mut next);
                     self.video_fullscreen_button(ui,Rect::from_min_size(canvas.min,egui::vec2(canvas.width(),32.)));
                 }
-                if chrome && record.file.kind==MediaKind::Video {
+                if record.file.kind==MediaKind::Video {
                     ui.painter().rect_filled(transport_rect,modern_ui::CONTROL_RADIUS,modern_ui::OVERLAY);
                     let mut controls=ui.new_child(egui::UiBuilder::new().id_salt("fullscreen-transport")
                         .max_rect(transport_rect).layout(egui::Layout::top_down(egui::Align::Min)));
@@ -690,11 +718,7 @@ impl Browser {
         next: &mut Option<MediaId>,
         close: &mut bool,
     ) {
-        let index = prepared
-            .view
-            .sequence
-            .iter()
-            .position(|id| *id == record.id)
+        let index = prepared.position(record.id)
             .unwrap_or(0)
             + 1;
         let count = format!("{index} / {}", prepared.view.sequence.len());
@@ -852,7 +876,7 @@ impl Browser {
             }
         }
         let sequence = &prepared.view.sequence;
-        let Some(index) = sequence.iter().position(|id| *id == current) else {
+        let Some(index) = prepared.position(current) else {
             return;
         };
         if let Some(record) = sequence
@@ -889,12 +913,9 @@ impl Browser {
             }
         }
         // The next video can follow an image: the EOF Next policy skips images.
-        let next_video = sequence
-            .iter()
-            .skip(index + 1)
-            .filter_map(|id| prepared.lookup.get(id))
-            .map(|i| &prepared.snapshot.files[*i])
-            .find(|r| r.file.kind == MediaKind::Video);
+        let next_video = prepared.next_video_after(index)
+            .and_then(|id| prepared.lookup.get(&id))
+            .map(|i| &prepared.snapshot.files[*i]);
         if let Some(record) = next_video {
             let ctx = ctx.clone();
             self.video_prefetch.request(
@@ -984,7 +1005,7 @@ impl Browser {
         next: &mut Option<MediaId>,
     ) {
         let sequence = &prepared.view.sequence;
-        let current = sequence.iter().position(|id| *id == viewer.id).unwrap_or(0);
+        let current = prepared.position(viewer.id).unwrap_or(0);
         let compact = prepared.lookup.get(&viewer.id)
             .is_some_and(|i| prepared.snapshot.files[*i].file.kind == MediaKind::Video);
         let stride = if compact {40.*16./9.+8.} else {84.};
@@ -1121,6 +1142,7 @@ impl Browser {
         ui.set_min_width(220.);
         modern_ui::quiet_menu(ui);
         self.favorite_menu(ui, &record.file.path);
+        self.file_menu(ui,record);
         self.shortcut_settings(ui);
         self.presentation_menu(ui);
         ui.separator();
@@ -1202,6 +1224,7 @@ impl Browser {
                 }
             }
         } else {
+            self.play_options(ui);
             self.video_rotation_menu(ui, record);
             ui.separator();
             if ui
@@ -1329,6 +1352,7 @@ impl Browser {
         prepared: &Prepared,
         next: &mut Option<MediaId>,
     ) {
+        if self.actions.modal() { return; }
         if self.presentation.mode != presentation_ui::Mode::Manual {
             let ctx = self.ctx.clone();
             self.presentation_tick(&ctx, viewer, prepared, next);
@@ -1369,21 +1393,7 @@ impl Browser {
         viewer.end_handled = true;
         match self.video_end_action {
             VideoEndAction::Next => {
-                let position = prepared
-                    .view
-                    .sequence
-                    .iter()
-                    .position(|id| *id == viewer.id);
-                *next = position.and_then(|pos| {
-                    prepared.view.sequence[pos + 1..]
-                        .iter()
-                        .find(|id| {
-                            prepared.lookup.get(id).is_some_and(|i| {
-                                prepared.snapshot.files[*i].file.kind == MediaKind::Video
-                            })
-                        })
-                        .copied()
-                });
+                *next = prepared.position(viewer.id).and_then(|pos| prepared.next_video_after(pos));
                 if let Some(id) = next {
                     self.positions.remove(id);
                 } else {

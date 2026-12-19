@@ -65,6 +65,10 @@ def main():
         assert before == {p.name:digest(p) for p in media.iterdir()}
     rows=result['runs'][0]['report']['rows']
     assert sum(r['name'].startswith('key-') for r in rows)==26
+    assert any(r['name']=='resume-same-version' for r in rows)
+    for case in ('frame-step','sync-adjusted','hover-ready'):
+        assert [r['round'] for r in rows if r['name']==case]==[0,1]
+    assert any(r['name']=='hover-reused' and r['hover_hits']>=1 and r['hover_decodes']==1 for r in rows)
     home_rows=[r for r in rows if r['name']=='key-Home']
     assert len(home_rows)==2 and all(r['player']['pause']=='no' and r['player']['time']<1.5 for r in home_rows)
     for expected in ['photo-ignores-video-controls','photo-left-previous','photo-right-next-flv1',

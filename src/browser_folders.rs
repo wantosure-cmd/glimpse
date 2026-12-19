@@ -1,14 +1,25 @@
 //! Folder headers, sticky breadcrumb, delayed recycle and progressive previews.
 use super::*;
 use media_browser::trash::TrashRequest;
-use std::sync::mpsc::{self, Receiver};
-pub(super) struct PendingFolders {
-    prepared: Arc<Prepared>,
-    paths: Vec<PathBuf>,
-    deadline: Instant,
-    receiver: Receiver<Result<Vec<TrashRequest>, String>>,
+use std::sync::mpsc;
+// One compact visual language for inline and sticky directory totals.
+fn folder_totals(ui: &egui::Ui, r: Rect, values: [u64; 3]) {
+    let painter = ui.painter().with_clip_rect(r);
+    let mut x = r.right() - 2.;
+    for (glyph, count) in [icons::Glyph::Photo, icons::Glyph::Video, icons::Glyph::Folder]
+        .into_iter().zip(values).rev()
+    {
+        let value = painter.layout_no_wrap(count.to_string(), egui::FontId::proportional(12.), modern_ui::TEXT);
+        let w = value.size().x + 33.;
+        let chip = Rect::from_center_size(egui::pos2(x-w/2.,r.center().y),egui::vec2(w,21.));
+        painter.rect_filled(chip, 6., Color32::from_black_alpha(48));
+        icons::paint_sized(&painter, Rect::from_center_size(chip.left_center()+egui::vec2(12.,0.), egui::Vec2::splat(14.)),
+            glyph, modern_ui::MUTED, 14.);
+        painter.galley(chip.left_center()+egui::vec2(23.,-value.size().y/2.),value,modern_ui::TEXT);
+        x -= w + 4.;
+    }
 }
-pub(super) type FolderPreparation = PendingFolders;
+
 impl Browser {
     pub(super) fn progressive_job(
         &mut self,
@@ -156,12 +167,7 @@ impl Browser {
             egui::vec2(child.available_width().max(30.), 26.),
             egui::Sense::click(),
         );
-        let font = egui::FontId::proportional(13.);
-        let stats_width = child
-            .painter()
-            .layout_no_wrap(stats.clone(), font.clone(), Color32::GRAY)
-            .size()
-            .x;
+        let stats_width = (title_rect.width() * 0.54).min(245.);
         let name_rect = Rect::from_min_max(
             title_rect.min,
             egui::pos2(
@@ -176,13 +182,8 @@ impl Browser {
             egui::FontId::proportional(14.),
             modern_ui::TEXT,
         );
-        child.painter().with_clip_rect(title_rect).text(
-            title_rect.right_center() - egui::vec2(4., 0.),
-            egui::Align2::RIGHT_CENTER,
-            stats,
-            font,
-            modern_ui::MUTED,
-        );
+        let totals_rect = Rect::from_min_max(egui::pos2(title_rect.right()-stats_width, title_rect.top()), title_rect.max);
+        folder_totals(&child, totals_rect, [header.counts.images, header.counts.videos, header.direct_folders]);
         let name_width = child
             .painter()
             .layout_no_wrap(
@@ -217,7 +218,7 @@ impl Browser {
             self.selected_folders.insert(header.directory.clone());
         }
         response.context_menu(|ui| self.folder_menu(ui, &header.directory));
-        response.on_hover_text(display_path(&header.directory));
+        response.on_hover_text(format!("{}\n{stats}", display_path(&header.directory)));
     }
     pub(super) fn folder_menu(&mut self, ui: &mut egui::Ui, path: &Path) {
         modern_ui::quiet_menu(ui);
@@ -280,9 +281,7 @@ impl Browser {
         ui.label(media_browser::ui_text!(msg_b48c9b0467b4));
         if ui
             .add_enabled(
-                self.pending_folders.is_none()
-                    && self.folder_prepare.is_none()
-                    && self.trash_operation.is_none()
+                self.permanent_prompt.is_none()
                     && self.rotation.is_none(),
                 modern_ui::MenuAction::new(
                     egui::RichText::new(media_browser::ui_text!(msg_7276352d766d))
@@ -475,11 +474,11 @@ impl Browser {
                 ui.set_width(viewport.width());
                 egui::Frame::new()
                     .fill(modern_ui::RAISED)
+                    .corner_radius(7.)
                     .inner_margin(4.)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let stats_width=ui.painter().layout_no_wrap(stats.clone(),egui::FontId::proportional(12.),modern_ui::MUTED)
-                                .size().x.min(ui.available_width()*0.48);
+                            let stats_width = (ui.available_width()*0.50).min(245.);
                             let breadcrumb_width = (ui.available_width()-stats_width-32.-2.*ui.spacing().item_spacing.x).max(24.);
                             ui.allocate_ui_with_layout(
                                 egui::vec2(breadcrumb_width, 28.),
@@ -516,9 +515,10 @@ impl Browser {
                                                     if toggle.clicked() {
                                                         self.toggle_folder_collapse(path);
                                                     }
+                                                    let active = i + 1 == chain.len();
                                                     let response = ui.selectable_label(
                                                         self.selected_folders.contains(path),
-                                                        name.as_ref(),
+                                                        egui::RichText::new(name.as_ref()).color(if active { modern_ui::TEXT } else { modern_ui::MUTED }),
                                                     );
                                                     if response.clicked() {
                                                         self.locate_folder(path);
@@ -554,10 +554,9 @@ impl Browser {
                                         });
                                 },
                             );
-                            let label=ui.allocate_ui_with_layout(egui::vec2(stats_width,28.),
-                                egui::Layout::left_to_right(egui::Align::Center),|ui| {
-                                    ui.add(egui::Label::new(egui::RichText::new(&stats).size(12.).color(modern_ui::MUTED)).truncate())
-                                }).inner.on_hover_text(&stats);
+                            let (r, label) = ui.allocate_exact_size(egui::vec2(stats_width,28.), egui::Sense::hover());
+                            folder_totals(ui, r, [media_counts.images, media_counts.videos, folders]);
+                            let label = label.on_hover_text(&stats);
                             if let Some(smoke)=self.design_smoke.as_mut(){smoke.sticky_stats=Some((media_counts,folders,label.rect));}
                             let response = ui
                                 .add_enabled_ui(target.is_some(), |ui| {
@@ -592,10 +591,6 @@ impl Browser {
     }
     pub(super) fn schedule_folder_delete(&mut self, fallback: &Path) {
         if self.features.cleanup.is_some()
-            || self.pending_trash.is_some()
-            || self.pending_folders.is_some()
-            || self.folder_prepare.is_some()
-            || self.trash_operation.is_some()
             || self.rotation.is_some()
             || self.permanent_prompt.is_some()
         {
@@ -617,6 +612,8 @@ impl Browser {
             }
         }
         let (tx, receiver) = mpsc::channel();
+        roots.retain(|path| !self.trash_hides_folder(path));
+        if roots.is_empty() { return; }
         let work = roots.clone();
         let root = self
             .sidebar
@@ -627,8 +624,7 @@ impl Browser {
         std::thread::spawn(move || {
             let result = work
                 .into_iter()
-                .enumerate()
-                .map(|(i, path)| {
+                .map(|path| {
                     if !path.starts_with(&root) {
                         return Err("Folder outside selected library".into());
                     }
@@ -646,7 +642,7 @@ impl Browser {
                     };
                     let request = TrashRequest {
                         empty_only: false,
-                        id: -(i as i64) - 1,
+                        id: -1,
                         directory: true,
                         root: boundary,
                         fingerprint: Fingerprint::read(&path)?,
@@ -659,69 +655,10 @@ impl Browser {
             let _ = tx.send(result);
             ctx.request_repaint();
         });
-        self.pending_folders = Some(PendingFolders {
-            prepared,
-            paths: roots,
-            deadline: Instant::now() + Duration::from_secs(10),
-            receiver,
-        });
-        self.ctx.request_repaint();
+        self.selected_folders.retain(|path| !roots.iter().any(|root| path.starts_with(root)));
+        self.queue_folder_trash(prepared, roots, receiver);
     }
     pub(super) fn folder_tick(&mut self, ctx: &egui::Context) {
-        if self
-            .pending_folders
-            .as_ref()
-            .is_some_and(|p| Instant::now() >= p.deadline)
-        {
-            self.folder_prepare = self.pending_folders.take();
-        }
-        if self.pending_folders.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
-        if self.folder_prepare.is_some()
-            && (self.trash_operation.is_some()
-                || self.rotation.is_some()
-                || self.permanent_prompt.is_some())
-        {
-            ctx.request_repaint_after(Duration::from_millis(100));
-            return;
-        }
-        let result = self.folder_prepare.as_ref().map(|p| p.receiver.try_recv());
-        match result {
-            Some(Ok(Ok(requests))) => {
-                // Defer until other destructive operations are finished.
-                if self.trash_operation.is_some()
-                    || self.rotation.is_some()
-                    || self.permanent_prompt.is_some()
-                {
-                    return;
-                }
-                let pending = self.folder_prepare.take().unwrap();
-                let ids = pending
-                    .prepared
-                    .snapshot
-                    .files
-                    .iter()
-                    .chain(self.prepared.iter().flat_map(|p| p.snapshot.files.iter()))
-                    .filter(|m| pending.paths.iter().any(|p| m.file.path.starts_with(p)))
-                    .map(|m| m.id)
-                    .collect();
-                self.close_detail();
-                self.start_trash_requests(pending.prepared, requests, ids);
-            }
-            Some(Ok(Err(error))) => {
-                self.folder_prepare = None;
-                self.trash_message = Some(error);
-            }
-            Some(Err(mpsc::TryRecvError::Disconnected)) => {
-                self.folder_prepare = None;
-                self.trash_message = Some(media_browser::ui_text!(msg_09a714c3b257).into());
-            }
-            _ => {}
-        }
-        if self.folder_prepare.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(50));
-        }
         if let Some(rx) = &self.shell_result {
             if let Ok(result) = rx.try_recv() {
                 self.shell_result = None;
@@ -735,38 +672,6 @@ impl Browser {
             } else {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
-        }
-    }
-    pub(super) fn folder_undo_ui(&mut self, ctx: &egui::Context) {
-        let Some(pending) = &self.pending_folders else {
-            return;
-        };
-        let seconds = pending
-            .deadline
-            .saturating_duration_since(Instant::now())
-            .as_secs_f32()
-            .ceil() as u32;
-        let count = pending.paths.len();
-        let mut undo = false;
-        egui::Area::new(egui::Id::unique("folder-undo"))
-            .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0., -32.))
-            .show(ctx, |ui| {
-                modern_ui::toast_frame(ui.style()).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(media_browser::ui_format!(
-                            msg_10c013c4d012,
-                            count = count,
-                            seconds = seconds
-                        ));
-                        undo = modern_ui::notice_undo(ui)
-                            .clicked();
-                    });
-                    ui.response().on_hover_text(media_browser::ui_text!(msg_a5ca50de174e));
-                });
-            });
-        if undo {
-            self.pending_folders = None;
         }
     }
     pub(super) fn shell_settings(&mut self, ui: &mut egui::Ui) {
@@ -976,9 +881,33 @@ impl FolderSmoke {
                 self.advance();
             }
             5 if self.at.elapsed() > Duration::from_millis(1000) => {
-                let pending = b.pending_folders.take().unwrap();
-                self.rows.push(serde_json::json!({"step":"undo","deduplicated":pending.paths.len()==1,"before_deadline":Instant::now()<pending.deadline,"files_present":p.snapshot.root.join("123/456/789/photo.jpg").exists()}));
-                self.advance();
+                let deadline = b.pending_trash.as_ref().unwrap().deadline;
+                let path = p.snapshot.root.join("photo.jpg");
+                let Some(id) = p.snapshot.files.iter().find(|m| m.file.path == path).map(|m| m.id) else {
+                    self.finish(b, ctx, Some("Missing root-level photo in folder smoke fixture"));
+                    return;
+                };
+                b.selection = HashSet::from([id]);
+                b.begin_trash();
+                self.phase = 15;
+                self.at = Instant::now();
+                let pending = b.pending_trash.as_ref().unwrap();
+                if pending.deadline <= deadline || !b.trash_hides_folder(&p.snapshot.root.join("123")) || !b.trash_blocks_media(id) {
+                    self.finish(b, ctx, Some("Mixed undo queue failed to hide targets or reset countdown"));
+                }
+            }
+            15 if self.at.elapsed() > Duration::from_millis(400) => {
+                let pending = b.pending_trash.take().unwrap();
+                b.refresh_trash_view();
+                let folder_hidden = !p.layout.headers.iter().any(|h| h.directory.starts_with(p.snapshot.root.join("123")));
+                let media_hidden = !p.view.sequence.iter().any(|id| p.snapshot.files[p.lookup[id]].file.path == p.snapshot.root.join("photo.jpg"));
+                if !folder_hidden || !media_hidden {
+                    self.finish(b, ctx, Some("Pending targets still occupy the prepared list"));
+                    return;
+                }
+                self.rows.push(serde_json::json!({"step":"undo","deduplicated":pending.folder_paths.len()==1,"before_deadline":Instant::now()<pending.deadline,"files_present":p.snapshot.root.join("123/456/789/photo.jpg").exists() && p.snapshot.root.join("photo.jpg").exists(),"mixed_targets_hidden":true,"deadline_reset":true}));
+                self.phase = 6;
+                self.at = Instant::now();
             }
             6 if self.at.elapsed() > Duration::from_millis(100) => {
                 b.selected_folders = HashSet::from([p.snapshot.root.join("delete-me")]);

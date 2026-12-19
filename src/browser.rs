@@ -64,6 +64,12 @@ mod presentation_ui;
 mod preview_failures;
 #[path = "browser_rotate.rs"]
 mod rotate_ui;
+#[path="browser_actions.rs"]
+mod actions;
+#[path="browser_cache.rs"]
+mod cache_panel;
+#[path="browser_scrub.rs"]
+mod scrub;
 #[path = "browser_seek_benchmark.rs"]
 mod seek_benchmark;
 #[path = "browser_subtitles.rs"]
@@ -296,6 +302,8 @@ impl Default for Config {
 }
 
 pub struct Browser {
+    actions: actions::State,
+    preview: scrub::Preview,
     gesture_smoke: Option<gesture_smoke::GestureSmoke>,
     gesture_state: gestures::GestureState,
     native_chrome: crate::platform::NativeWindowMetrics,
@@ -341,8 +349,6 @@ pub struct Browser {
     progressive_preview_paints: u64,
     folder_smoke: Option<folders::FolderSmoke>,
     selected_folders: HashSet<PathBuf>,
-    pending_folders: Option<folders::PendingFolders>,
-    folder_prepare: Option<folders::FolderPreparation>,
     shell_state: Option<bool>,
     shell_result: Option<std::sync::mpsc::Receiver<Result<bool, String>>>,
     video_prefetch: media_browser::video_prefetch::VideoPrefetch,
@@ -453,6 +459,7 @@ pub struct Browser {
     hidden_pause: Option<(MediaId, bool)>,
     root_text: String,
     path_editing: bool,
+    focus_path: bool,
     detail_open_frame: u64,
     selection_anchor: Option<MediaId>,
     preview_controls_rect: Option<Rect>,
@@ -487,6 +494,8 @@ pub struct Browser {
     edge_since: Option<Instant>,
     outside_since: Option<Instant>,
     data_dir: PathBuf,
+    cache_panel: cache_panel::Panel,
+    storage: media_browser::storage::Storage,
     initial_root: Option<PathBuf>,
     initial_open: Option<(PathBuf, u64)>,
     first_frame: bool,
@@ -512,22 +521,37 @@ pub(crate) struct StartupLibrary {
     root: Option<PathBuf>,
     library: LibraryService,
     generation: Option<u64>,
+    watcher: media_browser::watch::WatchService,
+    watch_epoch: u64,
     repaint: std::sync::Arc<std::sync::Mutex<Option<egui::Context>>>,
 }
 impl StartupLibrary {
-    pub(crate) fn start(args: &[String]) -> Self {
-        let (data_dir, config, root) = startup_config(args);
+    pub(crate) fn should_overlap(args: &[String], cache: &Path) -> bool {
+        args.iter().any(|s| s == "--startup-overlap-library")
+            || (!args.iter().any(|s| s == "--startup-serial-library")
+                && cache.join("index.sqlite").is_file())
+    }
+
+    pub(crate) fn start(args: &[String], storage: &media_browser::storage::Storage) -> Self {
+        let (data_dir, config, root) = startup_config(args, &storage.profile);
         let repaint = std::sync::Arc::new(std::sync::Mutex::new(None::<egui::Context>));
         let wake = repaint.clone();
         let library = LibraryService::new_recovering_excluding(
-            data_dir.join("index.sqlite"),
-            vec![data_dir.clone()],
+            storage.cache.join("index.sqlite"),
+            storage.exclusions(),
             move || {
                 if let Some(ctx) = wake.lock().unwrap().as_ref() {
                     ctx.request_repaint();
                 }
             },
         );
+        // Queue monitoring before the early scan. Adopt its epoch at navigation
+        // instead of restarting the watcher and losing changes during GL setup.
+        let wake = repaint.clone();
+        let watcher = media_browser::watch::WatchService::new(move || {
+            if let Some(ctx) = wake.lock().unwrap().as_ref() { ctx.request_repaint(); }
+        });
+        let watch_epoch = root.as_ref().map_or(0, |path| watcher.open(path, &storage.cache));
         let generation = root.as_ref().map(|path| library.open(path));
         crate::startup_trace::mark("startup_library_open_queued");
         Self {
@@ -536,19 +560,19 @@ impl StartupLibrary {
             root,
             library,
             generation,
+            watcher,
+            watch_epoch,
             repaint,
         }
     }
 }
-fn startup_config(args: &[String]) -> (PathBuf, Config, Option<PathBuf>) {
+fn startup_config(args: &[String], profile: &Path) -> (PathBuf, Config, Option<PathBuf>) {
     let argument = |key: &str| {
         args.iter()
             .position(|s| s == key)
             .and_then(|i| args.get(i + 1))
     };
-    let data_dir = argument("--data-dir")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_data_dir);
+    let data_dir = profile.to_owned();
     let mut config = std::fs::read(data_dir.join("settings.json"))
         .ok()
         .filter(|b| b.len() < 256 * 1024)
@@ -568,6 +592,7 @@ impl Browser {
         args: Vec<String>,
         started: Instant,
         startup: Option<StartupLibrary>,
+        storage: media_browser::storage::Storage,
     ) -> Self {
         crate::startup_trace::mark("browser_new_entry");
         cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
@@ -580,7 +605,7 @@ impl Browser {
                 .and_then(|i| args.get(i + 1))
                 .cloned()
         };
-        let (data_dir, config, initial_root, library, initial_open) = if let Some(startup) = startup
+        let (data_dir, config, initial_root, library, initial_open, watcher, watch_epoch) = if let Some(startup) = startup
         {
             *startup.repaint.lock().unwrap() = Some(cc.egui_ctx.clone());
             let initial_open = startup.root.clone().zip(startup.generation);
@@ -590,22 +615,24 @@ impl Browser {
                 startup.root,
                 startup.library,
                 initial_open,
+                startup.watcher,
+                startup.watch_epoch,
             )
         } else {
-            let (data_dir, config, root) = startup_config(&args);
+            let (data_dir, config, root) = startup_config(&args, &storage.profile);
             let ctx = cc.egui_ctx.clone();
             let library = LibraryService::new_recovering_excluding(
-                data_dir.join("index.sqlite"),
-                vec![data_dir.clone()],
+                storage.cache.join("index.sqlite"),
+                storage.exclusions(),
                 move || ctx.request_repaint(),
             );
-            (data_dir, config, root, library, None)
+            let ctx = cc.egui_ctx.clone();
+            let watcher = media_browser::watch::WatchService::new(move || ctx.request_repaint());
+            (data_dir, config, root, library, None, watcher, 0)
         };
         media_browser::ui_text::set_english(config.language == "en");
         crate::startup_trace::mark("browser_config_loaded");
         crate::startup_trace::mark("browser_library_started");
-        let ctx = cc.egui_ctx.clone();
-        let watcher = media_browser::watch::WatchService::new(move || ctx.request_repaint());
         let ctx = cc.egui_ctx.clone();
         let preparer = PrepareService::new_with_group_index(
             move || ctx.request_repaint(),
@@ -615,7 +642,8 @@ impl Browser {
         );
         let ctx = cc.egui_ctx.clone();
         let thumbnails =
-            ThumbnailService::new(data_dir.join("thumbnails"), move || ctx.request_repaint());
+            ThumbnailService::new(storage.cache.join("thumbnails"), move || ctx.request_repaint());
+        thumbnails.set_budget(storage.limit_mib * 1048576, false);
         let trash_ctx = cc.egui_ctx.clone();
         crate::startup_trace::mark("browser_workers_started");
         Self {
@@ -719,6 +747,8 @@ impl Browser {
             seek_flight: None,
             player_media: None,
             positions: HashMap::new(),
+            actions: Default::default(),
+            preview: Default::default(),
             resume_pending: None,
             resume_starting: false,
             resume_pause_override: None,
@@ -755,7 +785,7 @@ impl Browser {
             ctx: cc.egui_ctx.clone(),
             library,
             watcher,
-            watch_epoch: 0,
+            watch_epoch,
             watch_root: None,
             watch_source_root: None,
             watch_warning: None,
@@ -820,6 +850,7 @@ impl Browser {
             deferred_detail: None,
             hidden_pause: None,
             path_editing: false,
+            focus_path: false,
             detail_open_frame: 0,
             selection_anchor: None,
             preview_controls_rect: None,
@@ -876,8 +907,6 @@ impl Browser {
                     .with_preview_only(args.iter().any(|a| a == "--progressive-preview-only"))
             }),
             selected_folders: HashSet::new(),
-            pending_folders: None,
-            folder_prepare: None,
             shell_state: None,
             shell_result: None,
             textures: HashMap::new(),
@@ -908,6 +937,8 @@ impl Browser {
             edge_since: None,
             outside_since: None,
             data_dir,
+            cache_panel: Default::default(),
+            storage,
             initial_root,
             initial_open,
             first_frame: true,
@@ -990,14 +1021,16 @@ impl Browser {
         } else {
             None
         };
-        self.generation = self
+        let initial = self
             .initial_open
             .take()
             .filter(|(root, _)| root == &state.root && tree_root.is_none())
-            .map(|(_, generation)| generation)
-            .unwrap_or_else(|| self.library.open_view(&state.root, tree_root.as_deref()));
+            .map(|(_, generation)| generation);
+        self.generation = initial.unwrap_or_else(|| self.library.open_view(&state.root, tree_root.as_deref()));
         let watched = tree_root.unwrap_or_else(|| state.root.clone());
-        self.watch_epoch = self.watcher.open(&watched, &self.data_dir);
+        if initial.is_none() {
+            self.watch_epoch = self.watcher.open(&watched, &self.storage.cache);
+        }
         self.watch_source_root = Some(watched);
         self.watch_root = Some(state.root.clone());
         self.watch_warning = None;
@@ -1051,18 +1084,10 @@ impl Browser {
             self.revision += 1;
             self.preparer.submit(PrepareRequest {
                 tree: self.sidebar.clone(),
+                hidden: self.trash_visibility(),
                 revision: self.revision,
-                snapshot: {
-                    if self.features.only_favorites {
-                        let mut filtered = (**snapshot).clone();
-                        filtered
-                            .files
-                            .retain(|m| self.features.favorites.paths.contains(&m.file.path));
-                        Arc::new(filtered)
-                    } else {
-                        snapshot.clone()
-                    }
-                },
+                snapshot: snapshot.clone(),
+                favorites: self.features.only_favorites.then(|| self.features.favorites.clone()),
                 settings: self.settings.clone(),
                 collapsed: self.collapsed.clone(),
                 auto_fold_empty: self.auto_fold_empty,
@@ -1084,17 +1109,23 @@ impl Browser {
             self.last_width = width;
         }
     }
+    fn thumbnail_record(&self, job: &ThumbJob) -> Option<&MediaRecord> {
+        if job.generation != self.generation { return None; }
+        let snapshot = self.snapshot.as_ref()?;
+        // Preparation may lag the newest scan. Check the slot in the live snapshot,
+        // never accept a stale record just because the previous index contains it.
+        let record = self.prepared.as_ref()
+            .and_then(|p| p.lookup.get(&job.id))
+            .and_then(|&slot| snapshot.files.get(slot))
+            .filter(|r| r.id == job.id)
+            .or_else(|| snapshot.files.iter().find(|r| r.id == job.id))?;
+        (record.file.fingerprint == job.file.fingerprint && record.file.path == job.file.path)
+            .then_some(record)
+    }
+
     fn apply_thumbnail_metadata(&mut self, job: &ThumbJob, meta: &crate::thumbnails::ThumbMeta) {
-        if job.generation != self.generation {
-            return;
-        }
-        let Some(record) = self.snapshot.as_ref().and_then(|snapshot| {
-            snapshot.files.iter().find(|record| {
-                record.id == job.id && record.file.fingerprint == job.file.fingerprint
-            })
-        }) else {
-            return;
-        };
+        let Some(record) = self.thumbnail_record(job) else { return };
+        let needs_dimensions = record.width.zip(record.height).is_none();
         let duration = meta.duration_ms.or(record.duration_ms);
         if meta.animated {
             self.animated_images
@@ -1102,7 +1133,7 @@ impl Browser {
         } else {
             self.animated_images.remove(&job.id);
         }
-        if record.width.zip(record.height).is_none() && meta.width > 0 && meta.height > 0 {
+        if needs_dimensions && meta.width > 0 && meta.height > 0 {
             // Scheduling acknowledgement only: drawing/layout still wait for
             // the authoritative index snapshot and its stable geometry.
             self.dimension_hints
@@ -1183,7 +1214,7 @@ impl Browser {
             match event {
                 LibraryEvent::Tree(tree) if tree.generation == self.generation => {
                     if self.watch_source_root.as_ref() != Some(&tree.root) {
-                        self.watch_epoch = self.watcher.open(&tree.root, &self.data_dir);
+                        self.watch_epoch = self.watcher.open(&tree.root, &self.storage.cache);
                         self.watch_source_root = Some(tree.root.clone());
                     }
                     self.sidebar = Some(tree);
@@ -1365,14 +1396,7 @@ impl Browser {
             let Some(event) = self.thumbnails.poll_metadata_result() else {
                 break;
             };
-            if event.job.generation != self.generation
-                || !self.snapshot.as_ref().is_some_and(|snapshot| {
-                    snapshot.files.iter().any(|record| {
-                        record.id == event.job.id
-                            && record.file.fingerprint == event.job.file.fingerprint
-                    })
-                })
-            {
+            if event.result.is_err() && self.thumbnail_record(&event.job).is_none() {
                 continue;
             }
             match event.result {
@@ -1429,15 +1453,7 @@ impl Browser {
                 break;
             };
             thumbnail_results_processed += 1;
-            if event.job.generation != self.generation {
-                continue;
-            }
-            let valid = self.snapshot.as_ref().is_some_and(|s| {
-                s.files.iter().any(|m| {
-                    m.id == event.job.id && m.file.fingerprint == event.job.file.fingerprint
-                })
-            });
-            if !valid {
+            if self.thumbnail_record(&event.job).is_none() {
                 continue;
             }
             match event.result {
@@ -1645,6 +1661,7 @@ impl Browser {
         }
     }
     fn close_detail(&mut self) {
+        self.preview = Default::default();
         self.exit_video_fullscreen();
         self.presentation.mode = presentation_ui::Mode::Manual;
         self.presentation.playing = false;
@@ -1780,7 +1797,7 @@ impl Browser {
                 }
             }
             if let Some((id, text, since)) = &self.seek_notice
-                && self.pending_trash.is_none() && self.pending_folders.is_none() {
+                && self.pending_trash.is_none() {
                 if Some(*id) == self.player_media && since.elapsed() < Duration::from_millis(1200) {
                     let visible = rect.intersect(ui.clip_rect());
                     if visible.width() < 40. || visible.height() < 46. {
@@ -1810,12 +1827,14 @@ impl Browser {
     fn sidebar_contents(&mut self, ui: &mut egui::Ui) {
         if let Some(smoke) = self.design_smoke.as_mut() { smoke.tree_regions.clear(); }
         self.places_sidebar(ui);
+        ui.add_space(5.);
+        ui.separator();
         ui.add_space(4.);
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(media_browser::ui_text!(msg_1bd55f256f49))
-                    .size(10.)
-                    .color(modern_ui::MUTED),
+                    .size(12.)
+                    .color(modern_ui::TEXT),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let pin = icons::icon_button(
@@ -1861,6 +1880,7 @@ impl Browser {
                 ui.spacing_mut().item_spacing.y = 2.;
                 for &index in &tree.order {
                     let dir = &snapshot.directories[index];
+                    if self.trash_hides_folder(&dir.path) { continue; }
                     if dir
                         .path
                         .ancestors()
@@ -1894,7 +1914,7 @@ impl Browser {
                             if chosen {
                                 ui.visuals().selection.bg_fill
                             } else {
-                                modern_ui::SURFACE
+                                modern_ui::RAISED
                             },
                         );
                     }
@@ -1963,6 +1983,10 @@ impl Browser {
                         .file_name()
                         .unwrap_or(dir.path.as_os_str())
                         .to_string_lossy();
+                    let folder_icon = Rect::from_center_size(hit.left_center()+egui::vec2(10.,0.),egui::Vec2::splat(16.));
+                    icons::paint(ui.painter(), folder_icon, icons::Glyph::Folder,
+                        if chosen { ui.visuals().selection.stroke.color } else { modern_ui::MUTED });
+                    let hit = Rect::from_min_max(hit.min + egui::vec2(23.,0.), hit.max);
                     let galley =
                         egui::WidgetText::from(egui::RichText::new(name.as_ref()).size(13.).color(
                             if chosen {
@@ -2035,7 +2059,7 @@ impl Browser {
         }
         let Some(prepared) = self.prepared.clone() else {
             ui.vertical_centered(|ui| {
-                ui.add_space(100.);
+                ui.add_space((ui.available_height() * 0.32).clamp(24., 240.));
                 if self.snapshot.is_none() {
                     let (r, _) = ui.allocate_exact_size(egui::vec2(64., 64.), egui::Sense::hover());
                     media_browser::branding::paint(ui.painter(), r);
@@ -2048,7 +2072,17 @@ impl Browser {
                 } else {
                     media_browser::ui_text!(msg_1d3a0176f221)
                 });
-                ui.label(media_browser::ui_text!(msg_b7622205cdd2));
+                ui.add_space(4.);
+                ui.weak(media_browser::ui_text!(msg_b7622205cdd2));
+                if self.snapshot.is_none() && !self.scan_busy {
+                    ui.add_space(16.);
+                    let accent = self.workspace.appearance.accent();
+                    if ui.add(egui::Button::new(egui::RichText::new(media_browser::ui_text!(msg_fcf8b4bff0df))
+                        .color(modern_ui::CANVAS)).fill(accent).corner_radius(8.)
+                        .min_size(egui::vec2(152., 36.))).clicked() {
+                        self.pick_media_folder();
+                    }
+                }
             });
             return;
         };
@@ -2079,7 +2113,9 @@ impl Browser {
                 .layout
                 .visible_headers(viewport.min.y, viewport.max.y)
             {
-                self.folder_header(ui, header, origin, &prepared.snapshot.root);
+                if !self.trash_hides_folder(&header.directory) {
+                    self.folder_header(ui, header, origin, &prepared.snapshot.root);
+                }
             }
             if let Some(state) = loading_ui::empty_list_state(
                 prepared.snapshot.finished && !self.scan_busy,
@@ -2203,6 +2239,7 @@ impl Browser {
                     continue;
                 };
                 let record = &prepared.snapshot.files[*index];
+                if self.trash_blocks_media(record.id) { continue; }
                 let priority =
                     if card.rect.bottom() >= viewport.min.y && card.rect.y <= viewport.max.y {
                         1
@@ -2272,12 +2309,9 @@ impl Browser {
                     if let Some(smoke) = &mut self.format_smoke {
                         smoke.list_region = Some(fit);
                     }
-                    ui.painter().image(
-                        texture.id(),
-                        fit,
-                        Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
-                        Color32::WHITE,
-                    );
+                    egui::Image::new((texture.id(), fit.size()))
+                        .corner_radius(modern_ui::CARD_RADIUS)
+                        .paint_at(ui, fit);
                 } else if let Some(error) = self.failures.get(&key).or(record.error.as_ref()) {
                     ui.painter().text(
                         rect.center(),
@@ -2368,7 +2402,7 @@ impl Browser {
                             if selected {
                                 self.workspace.appearance.accent()
                             } else {
-                                modern_ui::BORDER.gamma_multiply(hover)
+                                Color32::from_white_alpha((85. * hover) as u8)
                             },
                         ),
                         egui::StrokeKind::Inside,
@@ -2744,13 +2778,17 @@ impl eframe::App for Browser {
                 self.first_ui_ms = Some(self.started.elapsed().as_millis());
             }
             ctx.request_repaint();
+            // A warm index may already be queued. Adopt the generation before
+            // polling so layout can run during the first native render.
+            if self.initial_open.is_some() {
+                if let Some(root) = self.initial_root.take() {
+                    self.navigate(root, false);
+                }
+            }
         } else if let Some(root) = self.initial_root.take() {
             self.navigate(root, false);
         }
-        // Do not consume early snapshots with generation zero before initial navigation.
-        if self.initial_open.is_none() || self.initial_root.is_none() {
-            self.poll(&ctx);
-        }
+        self.poll(&ctx);
 
         if let Some(benchmark) = &mut self.benchmark {
             let (ready, media, height) = self
@@ -2788,11 +2826,12 @@ impl eframe::App for Browser {
         }
         self.sidebar_button_rect = None;
         self.sidebar_pin_rect = None;
-        egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
-        egui::Panel::bottom("status").show(ui, |ui| self.bottom_status_bar(ui));
+        egui::Panel::top("toolbar").frame(egui::Frame::new().fill(modern_ui::CHROME).inner_margin(egui::Margin::symmetric(6, 2))).show(ui, |ui| self.toolbar(ui));
+        egui::Panel::bottom("status").frame(egui::Frame::new().fill(modern_ui::CHROME).inner_margin(egui::Margin::symmetric(12, 4))).show(ui, |ui| self.bottom_status_bar(ui));
         let sidebar_was_pinned = self.pinned;
         if sidebar_was_pinned {
             egui::Panel::left("directory")
+                .frame(egui::Frame::new().fill(modern_ui::CHROME).inner_margin(10.))
                 .exact_size(280.)
                 .show(ui, |ui| self.sidebar_contents(ui));
         }
@@ -2851,7 +2890,8 @@ impl eframe::App for Browser {
                     .constrain_to(screen)
                     .show(&ctx, |ui| {
                         egui::Frame::new()
-                            .fill(Color32::from_rgb(28, 30, 34))
+                            .fill(modern_ui::CHROME)
+                            .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(96) })
                             .corner_radius(8.)
                             .stroke(egui::Stroke::new(1., modern_ui::BORDER))
                             .inner_margin(10.)
@@ -2877,9 +2917,11 @@ impl eframe::App for Browser {
         if self.pending_trash.is_some() {
             if let Some(rect)=self.trash_undo_panel {self.control_regions.push(rect);}
         }
+        self.preview.hovered = false;
         self.detail(&ctx, &mut jobs);
+        if !self.preview.hovered { self.preview.clear(); }
+        self.file_dialogs(&ctx);
         self.paint_closing_motion(&ctx);
-        self.folder_undo_ui(&ctx);
         self.trash_ui(&ctx);
         self.rotation_dialog(&ctx);
         self.workspace_ui(&ctx);
@@ -3566,23 +3608,6 @@ fn display_path(path: &Path) -> String {
         text.trim_start_matches(r"\\?\").to_owned()
     }
 }
-fn default_data_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("LargeScreenMediaBrowser")
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("Library/Application Support/LargeScreenMediaBrowser")
-    }
-}
-
 #[cfg(test)]
 mod display_path_tests {
     use super::*;

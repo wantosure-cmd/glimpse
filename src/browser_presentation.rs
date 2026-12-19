@@ -41,6 +41,11 @@ impl Presentation {
         if self.key == Some((prepared.revision, size)) {
             return;
         }
+        if self.mode != Mode::Group {
+            self.plan.clear();
+            self.key = Some((prepared.revision, size));
+            return;
+        }
         let items: Vec<_> = prepared
             .view
             .sequence
@@ -86,7 +91,7 @@ impl Browser {
                 .iter()
                 .position(|p| p.ids.contains(&id))
         } else {
-            prepared.view.sequence.iter().position(|i| *i == id)
+            prepared.position(id)
         }?;
         let count = if groups {
             self.presentation.plan.len()

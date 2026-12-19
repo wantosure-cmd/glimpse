@@ -71,7 +71,7 @@ impl Browser {
             let (tx, rx) = std::sync::mpsc::channel();
             op.receiver = Some(rx);
             let ctx = self.ctx.clone();
-            let cache = self.data_dir.join("thumbnails");
+            let cache = self.storage.cache.join("thumbnails");
             std::thread::spawn(move || {
                 let results = requests
                     .into_iter()

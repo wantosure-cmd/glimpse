@@ -183,9 +183,9 @@ impl GestureSmoke {
             87=>{if ctx.input(|i|i.viewport().fullscreen)!=Some(true){return;}self.pointer=Some(ctx.content_rect().center());self.next();},
             88=>{if !self.check(b,ctx,"fullscreen-move-shows-controls",b.detail_layout.transport.is_some() && b.detail_layout.seek.is_some() && b.detail_layout.volume.is_some() && b.detail_layout.strip.is_none() && b.detail_layout.canvas.is_some_and(|r|(r.size()-ctx.content_rect().size()).length()<1.)){return;}self.next();},
             89=>{if self.at.elapsed()<Duration::from_millis(2300){return;}
-                if !self.check(b,ctx,"fullscreen-idle-hides-controls",b.detail_layout.transport.is_none() && b.detail_layout.volume.is_none()){return;}self.next();},
+                if !self.check(b,ctx,"fullscreen-idle-keeps-transport-hides-arrows",b.detail_layout.seek.is_some() && b.detail_layout.volume.is_some() && b.detail_layout.arrows.is_empty()){return;}self.next();},
             90=>{self.pointer=Some(ctx.content_rect().center()+egui::vec2(10.,0.));self.next();},
-            91=>{let Some(r)=b.detail_layout.volume else{return;};if !self.check(b,ctx,"fullscreen-move-restores-controls",b.detail_layout.seek.is_some()){return;}self.volume_click(r,0.7);self.next();},
+            91=>{let Some(r)=b.detail_layout.volume else{return;};if !self.check(b,ctx,"fullscreen-move-restores-arrows",!b.detail_layout.arrows.is_empty() && b.detail_layout.seek.is_some()){return;}self.volume_click(r,0.7);self.next();},
             92=>{if !self.check(b,ctx,"fullscreen-volume-100",self.volume_matches(b,100.)){return;}self.button(self.pointer.unwrap(),false);self.next();},
             93=>{if self.at.elapsed()<Duration::from_millis(2300){return;}
                 if !self.check(b,ctx,"fullscreen-hover-keeps-controls",b.detail_layout.transport.is_some()){return;}
@@ -196,7 +196,7 @@ impl GestureSmoke {
                 if !self.check(b,ctx,"fullscreen-drag-outside-keeps-controls",b.detail_layout.transport.is_some()){return;}self.button(self.pointer.unwrap(),false);self.next();},
             96=>{if self.at.elapsed()<Duration::from_millis(2300){
                     if self.at.elapsed()<Duration::from_millis(1800) && b.detail_layout.transport.is_none() {self.check(b,ctx,"fullscreen-release-delay",false);}return;}
-                if !self.check(b,ctx,"fullscreen-release-idle-hides",b.detail_layout.transport.is_none()){return;}b.exit_video_fullscreen();self.next();},
+                if !self.check(b,ctx,"fullscreen-release-idle-hides-arrows",b.detail_layout.seek.is_some() && b.detail_layout.arrows.is_empty()){return;}b.exit_video_fullscreen();self.next();},
             97=>{if ctx.input(|i|i.viewport().fullscreen)==Some(true){return;}
                 if !self.check(b,ctx,"fullscreen-exit-restores-transport",b.detail_layout.transport.is_some() && b.video_fullscreen.is_none()){return;}
                 b.gestures.distance=88.;b.gestures.videos_only=true;b.gestures.detail[2]=gestures::GestureAction::None;self.finish(ctx,None);},

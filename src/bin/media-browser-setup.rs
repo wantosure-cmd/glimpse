@@ -256,11 +256,11 @@ mod setup {
         let _guard = media_browser::instance::installation_guard()?;
         let (mut source, mut m) = payload(exe)?;
         no_reparse(root)?;
+        // Uninstall preserves user caches. Only allow a marked cache alongside a fresh install.
         if root.exists()
             && fs::read_dir(root)
                 .map_err(|e| e.to_string())?
-                .next()
-                .is_some()
+                .any(|entry| !entry.is_ok_and(|e| media_browser::storage::owned_cache(&e.path())))
         {
             return Err(media_browser::ui_text!(msg_d292eee4451c).into());
         }
@@ -495,8 +495,13 @@ mod setup {
             return Ok(());
         } else {
             let root = arg("--install-dir").unwrap_or_else(|| {
-                PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
-                    .join("Programs/LargeScreenMediaBrowser-Test")
+                let d = PathBuf::from(r"D:\Program Files");
+                if d.is_dir() && media_browser::storage::check_writable(&d).is_ok() {
+                    d.join("Glimpse")
+                } else {
+                    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
+                        .join("Programs/Glimpse")
+                }
             });
             if !silent
                 && !question(&media_browser::ui_format!(msg_bd1a7b3c6e92,

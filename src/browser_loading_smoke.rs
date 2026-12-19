@@ -123,7 +123,7 @@ impl LoadingSmoke {
                 ));
                 self.generation = b.generation;
                 b.selection.insert(record.id);
-                b.features.favorites.paths.insert(record.file.path.clone());
+                std::sync::Arc::make_mut(&mut b.features.favorites).paths.insert(record.file.path.clone());
                 self.capture(b, ctx, "locked-source-failed");
                 self.advance();
             }

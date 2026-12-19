@@ -11,7 +11,7 @@ pub(super) struct Cleanup {
     worker: Option<std::sync::mpsc::Receiver<Result<Vec<TrashRequest>, String>>>,
 }
 pub(super) struct Features {
-    pub favorites: Favorites,
+    pub favorites: Arc<Favorites>,
     pub only_favorites: bool,
     pub dragging: bool,
     drag_remove: bool,
@@ -32,7 +32,7 @@ impl Features {
         let result = Favorites::load(&dir.join("favorites.json"));
         let error = result.as_ref().err().cloned();
         Self {
-            favorites: result.unwrap_or_default(),
+            favorites: Arc::new(result.unwrap_or_default()),
             only_favorites: false,
             dragging: false,
             drag_remove: false,
@@ -60,10 +60,10 @@ impl Browser {
         let paths:Vec<_>=p.snapshot.files.iter().filter(|r| self.detail.as_ref().map_or_else(||self.selection.contains(&r.id),|v|v.id==r.id)).map(|r|r.file.path.clone()).collect();
         if paths.is_empty(){return;}
         let remove=paths.iter().all(|p|self.features.favorites.paths.contains(p));
-        let mut next=self.features.favorites.clone();
+        let mut next=(*self.features.favorites).clone();
         for path in paths {if remove {next.paths.remove(&path);}else {next.paths.insert(path);}}
         match next.save(&self.data_dir.join("favorites.json")) {
-            Ok(())=>{self.features.favorites=next;if self.features.only_favorites {self.prepare_dirty=true;self.prepare_after=Instant::now();}},
+            Ok(())=>{self.features.favorites=Arc::new(next);if self.features.only_favorites {self.prepare_dirty=true;self.prepare_after=Instant::now();}},
             Err(e)=>self.status=e,
         }
     }
@@ -75,13 +75,13 @@ impl Browser {
             self.status = self.features.favorites_error.clone().unwrap();
             return;
         }
-        let mut next = self.features.favorites.clone();
+        let mut next = (*self.features.favorites).clone();
         if !next.paths.remove(path) {
             next.paths.insert(path.to_owned());
         }
         match next.save(&self.data_dir.join("favorites.json")) {
             Ok(()) => {
-                self.features.favorites = next;
+                self.features.favorites = Arc::new(next);
                 if self.features.only_favorites {
                     self.prepare_dirty = true;
                     self.prepare_after = Instant::now();
@@ -165,17 +165,15 @@ impl Browser {
             );
         }
     }
-    pub(super) fn favorites_toolbar(&mut self, ui: &mut egui::Ui) {
-        if icons::labeled_button(
-            ui,
-            icons::Glyph::Star,
-            media_browser::ui_text!(msg_094e6eafb9a2)
-                .trim_start_matches('★')
-                .trim(),
-            self.features.only_favorites,
-        )
-        .clicked()
-        {
+    pub(super) fn favorites_toolbar(&mut self, ui: &mut egui::Ui, mini: bool) {
+        let label = media_browser::ui_text!(msg_094e6eafb9a2).trim_start_matches('★').trim();
+        let toggle = if mini {
+            let icon = if self.features.only_favorites { icons::Glyph::StarFilled } else { icons::Glyph::Star };
+            icons::icon_button(ui, icon, label)
+        } else {
+            icons::labeled_button(ui, icons::Glyph::Star, label, self.features.only_favorites)
+        };
+        if toggle.clicked() {
             self.features.only_favorites = !self.features.only_favorites;
             self.prepare_dirty = true;
             self.prepare_after = Instant::now();
@@ -252,21 +250,19 @@ impl Browser {
     }
     pub(super) fn copy_selected_files(&mut self, cut: bool) {
         if let Some(p) = &self.prepared {
-            let paths: Vec<_> = p
-                .view
-                .sequence
-                .iter()
-                .filter(|id| {
-                    self.selection.contains(id)
-                        || (self.selection.is_empty()
-                            && self.detail.as_ref().is_some_and(|v| v.id == **id))
-                })
-                .filter_map(|id| {
-                    p.lookup
-                        .get(id)
-                        .map(|i| p.snapshot.files[*i].file.path.clone())
-                })
-                .collect();
+            let path_for = |id: &MediaId| {
+                let record = p.snapshot.files.get(*p.lookup.get(id)?)?;
+                (record.id == *id).then(|| record.file.path.clone())
+            };
+            let paths: Vec<_> = if let Some(viewer) = &self.detail {
+                // Never fall back to a stale list selection if the viewer disappeared.
+                path_for(&viewer.id).into_iter().collect()
+            } else {
+                p.view.sequence.iter()
+                    .filter(|id| self.selection.contains(id))
+                    .filter_map(path_for)
+                    .collect()
+            };
             if let Some(smoke) = &mut self.features_smoke {
                 // Native event regression inspects payloads without replacing the user's clipboard.
                 smoke.clipboard.push((cut, paths));
@@ -318,7 +314,7 @@ impl Browser {
     pub(super) fn bottom_status_bar(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().interact_size.y = 20.;
         ui.horizontal(|ui| {
-            let stats_width = 250_f32.min(ui.available_width());
+            let stats_width = if ui.available_width() < 470. { 0. } else { 238. };
             let left_width =
                 (ui.available_width() - stats_width - ui.spacing().item_spacing.x).max(0.);
             ui.allocate_ui_with_layout(
@@ -343,6 +339,12 @@ impl Browser {
                     } else {
                         &self.status
                     };
+                    if ready || self.scan_busy {
+                        let (indicator, _) = ui.allocate_exact_size(egui::vec2(8., 12.), egui::Sense::hover());
+                        ui.painter().circle_filled(indicator.center(), 3., if ready {
+                            Color32::from_rgb(112, 200, 166)
+                        } else { modern_ui::WARNING });
+                    }
                     ui.add(egui::Label::new(egui::RichText::new(status).small().weak()).truncate())
                         .on_hover_text(&self.status);
                     if let Some(message) = &self.trash_message {
@@ -359,11 +361,10 @@ impl Browser {
                         ui.colored_label(modern_ui::WARNING, warning);
                     }
                     if let Some(p) = &self.prepared {
-                        ui.label(media_browser::ui_format!(
-                            msg_3cfb151cccd6,
-                            p.view.shown.images,
-                            p.view.shown.videos
-                        ));
+                        modern_ui::toolbar_divider(ui);
+                        ui.add(egui::Label::new(egui::RichText::new(media_browser::ui_format!(
+                            msg_3cfb151cccd6, p.view.shown.images, p.view.shown.videos
+                        )).size(12.)).truncate());
                     }
                     if !self.failures.is_empty() {
                         ui.colored_label(
@@ -502,8 +503,6 @@ impl Browser {
         if self.features.favorites_error.is_some()
             || self.pending_trash.is_some()
             || self.trash_operation.is_some()
-            || self.pending_folders.is_some()
-            || self.folder_prepare.is_some()
             || self.rotation.is_some()
             || self.permanent_prompt.is_some()
             || !self.trash_failures.is_empty()

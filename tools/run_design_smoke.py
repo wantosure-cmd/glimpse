@@ -1,11 +1,15 @@
 """Read-only native design check, in an isolated data directory and owned fixture."""
 from pathlib import Path
-import argparse, hashlib, json, shutil, subprocess, uuid, zlib, struct
+import os, argparse, hashlib, json, shutil, subprocess, uuid, zlib, struct
 ROOT = Path(__file__).resolve().parent.parent
 p = argparse.ArgumentParser()
 p.add_argument('--exe', type=Path, default=ROOT/'target/debug/media-browser.exe')
 p.add_argument('--prefix', default='raycast-design')
+p.add_argument('--cache-test', choices=('install','custom','fallback','profile','quota'))
+p.add_argument('--cache-only', action='store_true', help='Run the shorter browser fixture for cache checks')
 a = p.parse_args()
+if a.cache_only:
+    assert a.cache_test
 assert a.prefix.replace('-', '').isalnum()
 task = ROOT/'target'/('design-owned-'+uuid.uuid4().hex)
 media = task/'media'
@@ -34,15 +38,68 @@ for folder in ('', 'Travel', 'Travel/Coast', 'Studio'):
     shutil.copyfile(video, d/'02-video.mov')
 def hashes():
     return {str(f.relative_to(media)):hashlib.sha256(f.read_bytes()).hexdigest() for f in media.rglob('*') if f.is_file()}
+if a.cache_only:
+    (media/'图集 2').mkdir()
+    shutil.copyfile(public, media/'图集 2'/'photo.png')
 before=hashes()
 exe=a.exe.resolve(strict=True)
+env=None
+data_args=['--data-dir',str(task/'data')]
+if a.cache_test:
+    from run_video_switch_smoke import stage_application
+    exe,_,_,_=stage_application(exe,task)
+    local=task/'local'
+    legacy=local/'LargeScreenMediaBrowser'
+    legacy.mkdir(parents=True)
+    old=legacy/'favorites.json'
+    old.write_bytes(b'{"paths":[]}')
+    profile=local/'Glimpse'
+    profile.mkdir()
+    env={**os.environ,'LOCALAPPDATA':str(local)}
+    data_args=[]
+    parent=exe.parent
+    if a.cache_test in ('custom','fallback'):
+        chosen=task/'自选 目录'
+        if a.cache_test=='custom':
+            chosen.mkdir()
+            parent=chosen
+        (profile/'cache-location.json').write_text(json.dumps(dict(parent=str(chosen))),encoding='utf8')
+    if a.cache_test=='profile':
+        conflict=exe.parent/'GlimpseCache'
+        conflict.mkdir()
+        (conflict/'keep').write_bytes(b'keep')
+        parent=profile
+    cache=parent/'GlimpseCache'
+    if a.cache_test=='quota':
+        assert cache.parent==task/'application' and not cache.exists()
+        (profile/'cache-location.json').write_text(json.dumps(dict(limit_mib=128)),encoding='utf8')
+        thumb=cache/'thumbnails'
+        thumb.mkdir(parents=True)
+        (cache/'.glimpse-cache').write_bytes(b'Glimpse cache v1\n')
+        protected=thumb/'private.png'
+        protected.write_bytes(b'keep sample intact')
+        for i in range(17):
+            f=thumb/(f'{i:064x}.png')
+            with f.open('xb') as out:
+                out.truncate(8*1024*1024)
+            os.utime(f,(1000000000+i,1000000000+i))
+            f.with_suffix('.json').write_bytes(b'{}')
+        (legacy/'thumbnails').mkdir()
+        shutil.copyfile(public,legacy/'thumbnails'/('a'*64+'.png'))
+        (legacy/'thumbnails'/('a'*64+'.json')).write_text('{"width":640,"height":480}',encoding='ascii')
 out=ROOT/'artifacts'/(a.prefix+'-raw.json')
+mode=['--browser-smoke'] if a.cache_only else ['--design-smoke',str(out)]
 with (task/'stdout.log').open('wb') as stdout, (task/'stderr.log').open('wb') as stderr:
-    proc=subprocess.Popen([str(exe),'--design-smoke',str(out),'--open',str(media),'--data-dir',str(task/'data'),'--instance-scope',task.name],cwd=work,stdout=stdout,stderr=stderr)
+    proc=subprocess.Popen([str(exe),*mode,'--open',str(media),*data_args,'--instance-scope',task.name],cwd=work,env=env,stdout=stdout,stderr=stderr)
     code=proc.wait(timeout=110)
-raw=json.loads(out.read_text(encoding='utf-8'))
+if a.cache_only:
+    raw=json.loads((work/'artifacts/p2-browser-smoke.json').read_text(encoding='utf8'))
+    raw['checks_pass']=raw['decoded']>0 and raw['preview_failures']==0 and len(raw['steps'])==7 and raw['steps'][0]['media']==9
+    out.write_text(json.dumps(raw,ensure_ascii=False,indent=2),encoding='utf8')
+else:
+    raw=json.loads(out.read_text(encoding='utf-8'))
 pixel_checks = {}
-if raw['checks_pass']:
+if not a.cache_only and raw['checks_pass']:
     rows={r['name']:r for r in raw['rows']}
     ffmpeg=next((f for f in (ROOT/'vendor/runtime/ffmpeg.exe',exe.parent/'runtime/ffmpeg.exe') if f.is_file()),None)
     colors={}
@@ -61,6 +118,22 @@ if raw['checks_pass']:
         pixel_checks[name]=dict(max_channel_difference=delta,passed=delta<25)
     assert all(r['passed'] for r in pixel_checks.values()),pixel_checks
 result=dict(checks_pass=code==0 and raw['checks_pass'] and before==hashes(),exit_code=code,exe_sha256=hashlib.sha256(exe.read_bytes()).hexdigest(),work=str(work),raw=str(out),sources_unchanged=before==hashes(),scope=raw['scope'],rotation_pixels=pixel_checks)
+if a.cache_test:
+    assert old.read_bytes()==b'{"paths":[]}' and (profile/'favorites.json').is_file()
+    assert (cache/'index.sqlite').stat().st_size>0 and (cache/'.glimpse-cache').is_file()
+    assert list(task.rglob('index.sqlite'))==[cache/'index.sqlite']
+    if a.cache_test=='profile':
+        assert (conflict/'keep').read_bytes()==b'keep'
+    count=len(list((cache/'thumbnails').rglob('*.png')))
+    assert count>0
+    if a.cache_test=='quota':
+        assert protected.read_bytes()==b'keep sample intact'
+        assert not (thumb/('0'*64+'.png')).exists() and not (thumb/('0'*64+'.json')).exists()
+        assert (thumb/(f'{16:064x}.png')).exists()
+        remaining=sum(p.stat().st_size for p in thumb.glob('*.png') if len(p.stem)==64)
+        assert 0<remaining<=128*1024*1024
+        result.update(limit_mib=128,seed_mib=136,after_bytes=remaining,unrelated_preserved=True,oldest_removed=True)
+    result.update(cache_test=a.cache_test,cache=str(cache),png_count=count)
 (ROOT/'artifacts'/(a.prefix+'-verification.json')).write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
 print(json.dumps(result,ensure_ascii=False,indent=2))
 assert result['checks_pass'],raw

@@ -1,4 +1,4 @@
-<!-- 当前本地测试0.4.64：全屏播放控制栏，实际证据看dist/0.4.64/verification/index.json；旧包冻结。 -->
+<!-- 当前本地测试0.4.66：合并删除倒计时、全屏常驻进度条；实际证据看dist/0.4.66/verification/index.json。 -->
 <p align="center">
   <img src="assets/brand/glimpse.png" width="88" alt="掠影 Glimpse 标志">
 </p>

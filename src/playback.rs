@@ -366,7 +366,7 @@ impl Player {
             if code < 0 {
                 return Err(media_browser::ui_format!(msg_665e30cdc42e, code = code));
             }
-            for name in ["volume", "speed"] {
+            for name in ["volume", "speed", "audio-delay", "sub-delay"] {
                 let key = CString::new(name).unwrap();
                 observe(handle, 0, key.as_ptr(), 5);
             }
@@ -504,7 +504,13 @@ impl Player {
         let cookie = self.load_cookie.get().wrapping_add(1).max(1);
         self.load_cookie.set(cookie);
         self.expected_entry.set(None);
-        self.tagged_command(&["loadfile", &text, "replace"], cookie)?;
+        if media_browser::media_path::network_mp4(&path) {
+            // File-local: never leak this policy into the next MKV/FLV/local file.
+            self.tagged_command(&["loadfile", &text, "replace", "-1",
+                "demuxer-lavf-o=fflags=+ignidx"], cookie)?;
+        } else {
+            self.tagged_command(&["loadfile", &text, "replace"], cookie)?;
+        }
         self.render_content_valid = false;
         self.frame_render_pending = false;
         self.source = Some(path);
@@ -546,6 +552,7 @@ impl Player {
                 "mute"
                     | "volume"
                     | "speed"
+                    | "sub-delay" | "audio-delay"
                     | "pause"
                     | "loop-file"
                     | "mpv-version"

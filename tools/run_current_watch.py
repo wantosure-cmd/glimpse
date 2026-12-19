@@ -26,6 +26,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--executable', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--warm', action='store_true', help='Prime an isolated index before exercising the watcher')
     args = parser.parse_args()
     exe = args.executable.resolve(strict=True)
     before = production_inputs()
@@ -53,6 +54,11 @@ def main():
 
     sources = hashes()
     save('p4-watch-ui-originals-before.json', sources)
+    if args.warm:
+        subprocess.run([str(exe), '--instance-scope', task.name + '-prime',
+                        '--open', str(media), '--data-dir', str(task / 'data'),
+                        '--quit-after', '3000'], cwd=work, check=True, timeout=40)
+        assert (task / 'data/index.sqlite').is_file()
     started = time.time()
     with (evidence / 'stdout.log').open('wb') as stdout, (evidence / 'stderr.log').open('wb') as stderr:
         app = subprocess.Popen([str(exe), '--watch-smoke', '--instance-scope', task.name,
@@ -74,7 +80,7 @@ def main():
                                 '--evidence-dir', str(evidence)], stdout=log, stderr=subprocess.STDOUT)
     assert check.returncode == 0, str(evidence / 'verifier.log')
     result = json.loads((evidence / 'p4-watch-ui-verification.json').read_text(encoding='utf8'))
-    result.update(evidence=str(evidence), production_inputs_unchanged=before == production_inputs(),
+    result.update(warm_index=args.warm, evidence=str(evidence), production_inputs_unchanged=before == production_inputs(),
                   production_source_sha256=before, original_sources_unchanged=sources == hashes())
     assert result['checks_pass'] and result['production_inputs_unchanged']
     assert result['original_sources_unchanged'] and initial == sha(exe)

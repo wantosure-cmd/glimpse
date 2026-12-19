@@ -177,6 +177,26 @@ impl FeaturesSmoke {
                     );
                     return;
                 }
+                b.selection.insert(self.ids[1]);
+                if !b.rotation_label(true,None).contains("· 2 ") {
+                    self.finish(ctx,Some("Rotation menu missing photo count"));return;
+                }
+                self.checks.push("rotation-count".into());
+                b.selection.remove(&self.ids[1]);
+                b.open_detail(self.ids[1]);
+                self.events.push(egui::Event::Copy);
+                self.phase=40; self.at=Instant::now();
+            }
+            40=>{
+                if self.clipboard.get(2)!=Some(&(false,vec![self.paths[1].clone()])) || !b.selection.contains(&self.ids[0]){
+                    self.finish(ctx,Some("Detail copy did not override list selection"));return;
+                }
+                self.checks.push("detail-copy-ignores-list-selection".into());
+                b.close_detail();self.phase=41;self.at=Instant::now();
+            }
+            41=>{
+                if !b.list_regions.contains_key(&self.ids[0]){return;}
+                self.phase=3;
                 b.selection.clear();
                 let pos = b.list_regions[&self.ids[0]].min + egui::vec2(18., 18.);
                 self.pointer(pos, Some(true));

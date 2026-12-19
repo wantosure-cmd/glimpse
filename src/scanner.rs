@@ -181,7 +181,7 @@ fn scan_excluding(
                 }
             };
             let path = entry.path();
-            if excluded.iter().any(|excluded| path.starts_with(excluded)) {
+            if excluded.iter().any(|excluded| path.starts_with(excluded)) || crate::storage::owned_cache(&path) {
                 continue;
             }
             // Windows directory enumeration already provides these attributes.

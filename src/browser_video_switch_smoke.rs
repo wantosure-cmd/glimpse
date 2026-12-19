@@ -130,7 +130,7 @@ impl VideoSwitchSmoke {
                     if record.file.kind != MediaKind::Video { return Err("Non-video source".into()); }
                     favorites.insert(record.file.path.clone());
                 }
-                b.features.favorites.paths = favorites; b.features.only_favorites = true;
+                std::sync::Arc::make_mut(&mut b.features.favorites).paths = favorites; b.features.only_favorites = true;
                 b.settings.filter = MediaFilter::Videos; b.settings.sort = SortField::Name; b.settings.descending = false;
                 b.muted = true; b.video_end_action = VideoEndAction::Pause;
                 b.shortcuts.next = media_browser::shortcuts::DetailKey::PageDown;

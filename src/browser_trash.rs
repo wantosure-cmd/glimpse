@@ -1,12 +1,16 @@
 //! UI-side recycle coordinator. Source release gates precede every Shell submission.
 use super::*;
 use media_browser::trash::{TrashEvent, TrashRequest};
+type FolderTrashPreparation = std::sync::mpsc::Receiver<Result<Vec<TrashRequest>, String>>;
+
 pub(super) struct PendingTrash {
     prepared: Arc<Prepared>,
     requests: Vec<TrashRequest>,
     ids: HashSet<MediaId>,
     created: Instant,
-    deadline: Instant,
+    pub(super) deadline: Instant,
+    pub(super) folder_paths: Vec<PathBuf>,
+    folders: Vec<FolderTrashPreparation>,
 }
 pub(super) struct PermanentPrompt {
     prepared: Arc<Prepared>,
@@ -24,7 +28,6 @@ pub(super) struct TrashOperation {
     directories: Vec<PathBuf>,
     started: Instant,
     pub(super) submitted: bool,
-    sequence: Vec<MediaId>,
     detail: Option<MediaId>,
     root: PathBuf,
     success: HashSet<MediaId>,
@@ -39,12 +42,13 @@ impl Browser {
         self.trash_operation.as_ref().is_some_and(|op| !op.submitted)
     }
     pub(super) fn trash_blocks_media(&self, id: MediaId) -> bool {
-        let Some(op) = &self.trash_operation else { return false; };
-        if op.ids.contains(&id) { return true; }
-        let path = self.prepared.as_ref().and_then(|p| {
-            p.lookup.get(&id).map(|i| &p.snapshot.files[*i].file.path)
-        });
-        path.is_some_and(|path| op.directories.iter().any(|root| path.starts_with(root)))
+        if self.pending_trash.as_ref().is_some_and(|p| p.ids.contains(&id))
+            || self.trash_operation.as_ref().is_some_and(|op| op.ids.contains(&id))
+        {
+            return true;
+        }
+        self.prepared.as_ref().and_then(|p| p.lookup.get(&id).map(|i| &p.snapshot.files[*i].file.path))
+            .is_some_and(|path| self.trash_hides_folder(path))
     }
     pub(super) fn trash_diagnostic_for_smoke(&self) -> serde_json::Value {
         serde_json::json!({
@@ -60,11 +64,7 @@ impl Browser {
         })
     }
     pub(super) fn begin_trash(&mut self) {
-        if self.trash_operation.is_some()
-            || self.pending_trash.is_some()
-            || self.pending_folders.is_some()
-            || self.folder_prepare.is_some()
-            || self.features.cleanup.is_some()
+        if self.features.cleanup.is_some()
             || self.rotation.is_some()
             || self.permanent_prompt.is_some()
         {
@@ -82,7 +82,7 @@ impl Browser {
             .view
             .sequence
             .iter()
-            .filter(|id| ids.contains(id))
+            .filter(|id| ids.contains(id) && !self.trash_blocks_media(**id))
             .filter_map(|id| {
                 prepared.lookup.get(id).map(|index| {
                     let record = &prepared.snapshot.files[*index];
@@ -100,9 +100,67 @@ impl Browser {
         if requests.is_empty() {
             return;
         }
-        let created=Instant::now();
-        self.pending_trash=Some(PendingTrash {prepared,requests,ids,created,deadline:created+Duration::from_secs(10)});
+        let ids: HashSet<_> = requests.iter().map(|r| r.id).collect();
+        self.selection.retain(|id| !ids.contains(id));
+        let pending = self.extend_trash(prepared);
+        pending.ids.extend(ids);
+        pending.requests.extend(requests);
+        self.hide_trash_selection();
+    }
+    fn extend_trash(&mut self, prepared: Arc<Prepared>) -> &mut PendingTrash {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(10);
+        let pending = self.pending_trash.get_or_insert_with(|| PendingTrash {
+            prepared, requests: Vec::new(), ids: HashSet::new(), created: now, deadline,
+            folder_paths: Vec::new(), folders: Vec::new(),
+        });
+        pending.deadline = deadline;
+        pending
+    }
+    pub(super) fn queue_folder_trash(
+        &mut self,
+        prepared: Arc<Prepared>,
+        paths: Vec<PathBuf>,
+        receiver: FolderTrashPreparation,
+    ) {
+        let pending = self.extend_trash(prepared);
+        pending.folder_paths.extend(paths);
+        pending.folders.push(receiver);
+        self.hide_trash_selection();
+    }
+    pub(super) fn refresh_trash_view(&mut self) {
+        self.prepare_dirty = true;
+        self.prepare_after = Instant::now();
         self.ctx.request_repaint();
+    }
+    fn hide_trash_selection(&mut self) {
+        if let Some(id) = self.detail.as_ref().map(|viewer| viewer.id)
+            && self.trash_blocks_media(id)
+        {
+            let next = self.prepared.as_ref().and_then(|p| {
+                let i = p.position(id)?;
+                p.view.sequence[i+1..].iter().chain(p.view.sequence[..i].iter().rev())
+                    .copied().find(|id| !self.trash_blocks_media(*id))
+            });
+            if let Some(next) = next { self.open_detail(next); } else { self.close_detail(); }
+        }
+        self.refresh_trash_view();
+    }
+    pub(super) fn trash_visibility(&self) -> media_browser::prepare::HiddenMedia {
+        let mut hidden = media_browser::prepare::HiddenMedia::default();
+        if let Some(pending) = &self.pending_trash {
+            hidden.ids.extend(&pending.ids);
+            hidden.folders.extend(pending.folder_paths.iter().cloned());
+        }
+        if let Some(op) = &self.trash_operation {
+            hidden.ids.extend(&op.ids);
+            hidden.folders.extend(op.directories.iter().cloned());
+        }
+        hidden
+    }
+    pub(super) fn trash_hides_folder(&self, path: &Path) -> bool {
+        self.pending_trash.as_ref().is_some_and(|p| p.folder_paths.iter().any(|root| path.starts_with(root)))
+            || self.trash_operation.as_ref().is_some_and(|op| op.directories.iter().any(|root| path.starts_with(root)))
     }
     pub(super) fn start_trash_requests(
         &mut self,
@@ -157,7 +215,6 @@ impl Browser {
             directories,
             started: Instant::now(),
             submitted: false,
-            sequence: prepared.view.sequence.clone(),
             detail,
             root: prepared.snapshot.root.clone(),
             success: HashSet::new(),
@@ -170,6 +227,7 @@ impl Browser {
     }
     fn abort_trash_release(&mut self, message: String) {
         if let Some(op) = self.trash_operation.take() {
+            self.refresh_trash_view();
             self.thumbnails.unblock_sources(&op.ids);
             self.trash_message = Some(media_browser::ui_format!(
                 msg_5da40cfb0e14,
@@ -199,10 +257,49 @@ impl Browser {
     pub(super) fn trash_tick(&mut self, ctx: &egui::Context) {
         if self.pending_trash.as_ref().is_some_and(|p|Instant::now()>=p.deadline)
             && self.trash_operation.is_none() && self.rotation.is_none() && self.permanent_prompt.is_none() {
-            let pending=self.pending_trash.take().unwrap();
-            let wait=pending.created.elapsed().as_secs_f64()*1000.;
-            self.start_trash_requests(pending.prepared,pending.requests,pending.ids);
-            if let Some(op)=self.trash_operation.as_mut(){op.undo_wait_ms=Some(wait);}
+            use std::sync::mpsc::TryRecvError;
+            let mut pending = self.pending_trash.take().unwrap();
+            let mut waiting = Vec::new();
+            for receiver in pending.folders.drain(..) {
+                match receiver.try_recv() {
+                    Ok(Ok(requests)) => pending.requests.extend(requests),
+                    Ok(Err(error)) => self.trash_message = Some(error),
+                    Err(TryRecvError::Empty) => waiting.push(receiver),
+                    Err(TryRecvError::Disconnected) => {
+                        self.trash_message = Some(media_browser::ui_text!(msg_09a714c3b257).into());
+                    }
+                }
+            }
+            if !waiting.is_empty() {
+                pending.folders = waiting;
+                self.pending_trash = Some(pending);
+            } else {
+                let mut directories: Vec<_> = pending.requests.iter().filter(|r| r.directory)
+                    .map(|r| r.path.clone()).collect();
+                directories.sort_by_key(|path| path.components().count());
+                let mut roots: Vec<PathBuf> = Vec::new();
+                for path in directories {
+                    if !roots.iter().any(|root| path.starts_with(root)) { roots.push(path); }
+                }
+                let mut seen = HashSet::new();
+                pending.requests.retain(|r| {
+                    !roots.iter().any(|root| r.path.starts_with(root) && (!r.directory || r.path != *root))
+                        && seen.insert(r.path.clone())
+                });
+                for (i, request) in pending.requests.iter_mut().filter(|r| r.directory).enumerate() {
+                    request.id = -(i as i64) - 1;
+                }
+                let prepared = self.prepared.clone().unwrap_or(pending.prepared);
+                let mut ids: HashSet<_> = pending.requests.iter().map(|r| r.id).collect();
+                ids.extend(prepared.snapshot.files.iter()
+                    .filter(|m| roots.iter().any(|root| m.file.path.starts_with(root))).map(|m| m.id));
+                if !pending.requests.is_empty() {
+                    let wait = pending.created.elapsed().as_secs_f64() * 1000.;
+                    self.start_trash_requests(prepared, pending.requests, ids);
+                    if let Some(op) = self.trash_operation.as_mut() { op.undo_wait_ms = Some(wait); }
+                }
+                self.refresh_trash_view();
+            }
         }
         if self.pending_trash.is_some(){ctx.request_repaint_after(Duration::from_millis(100));}
         let Some(op) = self.trash_operation.as_ref() else {
@@ -276,6 +373,11 @@ impl Browser {
                             }
                         }
                         Err(error) => {
+                            if !request.directory && self.detail.is_none()
+                                && self.watch_root.as_ref().is_some_and(|root| request.path.starts_with(root))
+                            {
+                                self.selection.insert(request.id);
+                            }
                             if !op.permanent && media_browser::trash::can_offer_permanent(&error) {
                                 op.fallback.push(request.clone());
                             }
@@ -325,6 +427,7 @@ impl Browser {
                     }
                     let op = self.trash_operation.take().unwrap();
                     self.thumbnails.unblock_sources(&op.ids);
+                    if op.results.len() != op.success.len() { self.refresh_trash_view(); }
                     if !op.fallback.is_empty() {
                         self.permanent_prompt = Some(PermanentPrompt {
                             prepared: op.prepared.clone(),
@@ -353,10 +456,10 @@ impl Browser {
                         if !op.success.contains(&id) {
                             return Some(id);
                         }
-                        let index = op.sequence.iter().position(|i| *i == id)?;
-                        op.sequence[index + 1..]
+                        let index = op.prepared.position(id)?;
+                        op.prepared.view.sequence[index + 1..]
                             .iter()
-                            .chain(op.sequence[..index].iter().rev())
+                            .chain(op.prepared.view.sequence[..index].iter().rev())
                             .find(|id| !op.success.contains(id))
                             .copied()
                     });
@@ -413,7 +516,7 @@ impl Browser {
                 .anchor(egui::Align2::RIGHT_TOP,egui::vec2(-12.,48.)).show(ctx,|ui| {
                     modern_ui::toast_frame(ui.style()).show(ui,|ui| {
                         ui.horizontal(|ui| {
-                            ui.label(media_browser::ui_format!(msg_media_delete_undo,count=pending.requests.len(),seconds=seconds));
+                            ui.label(media_browser::ui_format!(msg_media_delete_undo,count=pending.requests.iter().filter(|r| !r.directory).count()+pending.folder_paths.len(),seconds=seconds));
                             let button=modern_ui::notice_undo(ui);
                             self.trash_undo_button=Some(button.rect);self.control_focused |= button.has_focus();
                             undo=button.clicked();
@@ -423,13 +526,19 @@ impl Browser {
                 });
             self.trash_undo_panel=Some(panel.response.rect);
             self.control_regions.push(panel.response.rect);
-            if undo {self.pending_trash=None;self.trash_undo_panel=None;self.trash_undo_button=None;}
+            if undo {
+                self.pending_trash = None;
+                self.trash_undo_panel = None;
+                self.trash_undo_button = None;
+                self.refresh_trash_view();
+            }
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         if let Some(op) = &self.trash_operation {
+            let offset = self.trash_undo_panel.map_or(48., |r| r.bottom() - ctx.content_rect().top() + 8.);
             egui::Area::new(egui::Id::unique("recycle-progress"))
                 .order(egui::Order::Tooltip)
-                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12., 48.))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12., offset))
                 .interactable(false)
                 .show(ctx, |ui| {
                     modern_ui::toast_frame(ui.style()).show(ui, |ui| {

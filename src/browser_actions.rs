@@ -295,7 +295,7 @@ impl Browser {
     }
     pub(super) fn file_menu(&mut self, ui: &mut egui::Ui, r: &MediaRecord) {
         if r.file.kind == MediaKind::Image {
-            if ui.button(tr!(copy_pixels)).clicked() {
+            if ui.add(modern_ui::MenuAction::new(tr!(copy_pixels)).icon(icons::Glyph::Photo)).clicked() {
                 let f = r.file.clone();
                 self.actions.start(&self.ctx, move || {
                     let image = pixels(&f)?;
@@ -306,18 +306,18 @@ impl Browser {
                 });
                 ui.close();
             }
-            if ui.button(tr!(picture_info)).clicked() {
+            if ui.add(modern_ui::MenuAction::new(tr!(picture_info)).icon(icons::Glyph::Sidebar)).clicked() {
                 let r = r.clone();
                 self.actions.start(&self.ctx, move || details(r));
                 ui.close();
             }
         }
         ui.menu_button(tr!(file_options), |ui| {
-            if ui.button(format!("{}    F2", tr!(rename_item))).clicked() {
+            if ui.add(modern_ui::MenuAction::new(tr!(rename_item)).icon(icons::Glyph::Keyboard).key("F2")).clicked() {
                 self.rename_dialog(&r.file);
                 ui.close_kind(egui::UiKind::Menu);
             }
-            if ui.button(tr!(open_using)).clicked() {
+            if ui.add(modern_ui::MenuAction::new(tr!(open_using)).icon(icons::Glyph::Restore)).clicked() {
                 let f = r.file.clone();
                 self.actions.start(&self.ctx, move || {
                     shell(&f, true, &mut Vec::new())?;
@@ -457,14 +457,24 @@ impl Browser {
         self.apply_options();
     }
     pub(super) fn play_fields(&mut self, ui: &mut egui::Ui) {
-        ui.spacing_mut().interact_size.y = 20.;
-        ui.label(tr!(speed_label));
+        ui.set_width(248.);
+        ui.style_mut().override_font_id = Some(egui::FontId::proportional(12.));
+        ui.spacing_mut().interact_size.y = 22.;
+        ui.spacing_mut().item_spacing = egui::vec2(5., 4.);
+        ui.spacing_mut().button_padding = egui::vec2(5., 2.);
+        ui.spacing_mut().slider_width = 184.;
+        ui.horizontal(|ui| {
+            ui.label(tr!(speed_label));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.weak("Ctrl+↑/↓   ·   R  1×");
+            });
+        });
         let mut speed = self.playback_speed;
         if ui
             .add(
-                egui::Slider::new(&mut speed, 0.25..=4.)
+                modern_ui::QuietSlider(egui::Slider::new(&mut speed, 0.25..=4.)
                     .step_by(0.25)
-                    .suffix("×"),
+                    .suffix("×")) ,
             )
             .changed()
         {
@@ -475,7 +485,7 @@ impl Browser {
         ui.horizontal_wrapped(|ui| {
             for rate in [0.5, 1., 1.25, 1.5, 2.] {
                 if ui
-                    .selectable_label(self.playback_speed == rate, format!("{rate}×"))
+                    .add_sized([44., 22.], egui::Button::selectable(self.playback_speed == rate, format!("{rate}×")))
                     .clicked()
                 {
                     self.actions.pending = Some(Change::Key(VideoShortcut::Speed(
@@ -491,20 +501,20 @@ impl Browser {
                 self.actions.pending = Some(Change::Key(VideoShortcut::Volume(100. - self.volume)));
             }
         });
-        if ui.button(format!("{}    F", tr!(frame_next))).clicked() {
+        if ui.add(modern_ui::MenuAction::new(tr!(frame_next)).icon(icons::Glyph::Play).key("F")).clicked() {
             self.actions.pending = Some(Change::Key(VideoShortcut::Frame));
             ui.close();
         }
         ui.separator();
         for (i, label) in [tr!(sub_sync), tr!(audio_sync)].into_iter().enumerate() {
             ui.horizontal(|ui| {
-                ui.label(label);
+                ui.add_sized([76., 22.], egui::Label::new(label).halign(egui::Align::Min));
                 let mut value = self.actions.delay[i];
                 let old = value;
                 if ui.button("−").clicked() {
                     value -= 50;
                 }
-                ui.add(
+                ui.add_sized([68., 22.],
                     egui::DragValue::new(&mut value)
                         .speed(10)
                         .suffix(" ms")
@@ -521,7 +531,7 @@ impl Browser {
                 }
             });
         }
-        ui.small(tr!(sync_hint));
+        ui.weak(tr!(sync_hint));
     }
     pub(super) fn apply_options(&mut self) {
         match self.actions.pending.take() {

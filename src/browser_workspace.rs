@@ -36,18 +36,21 @@ pub(super) enum Category {
     Subtitles,
     Shortcuts,
     Integration,
+    Cache,
 }
 impl Category {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::General,
         Self::Appearance,
         Self::Video,
         Self::Subtitles,
         Self::Shortcuts,
         Self::Integration,
+        Self::Cache,
     ];
     fn label(self) -> &'static str {
         match self {
+            Self::Cache => media_browser::ui_text!(cache_nav),
             Self::General => media_browser::ui_text!(msg_40fae00b7c6d),
             Self::Appearance => media_browser::ui_text!(msg_86a63f23a076),
             Self::Video => media_browser::ui_text!(msg_a2aee80dcb89),
@@ -58,6 +61,7 @@ impl Category {
     }
     fn icon(self) -> Glyph {
         match self {
+            Self::Cache => Glyph::Disk,
             Self::General => Glyph::Settings,
             Self::Appearance => Glyph::Palette,
             Self::Video => Glyph::Video,
@@ -68,6 +72,7 @@ impl Category {
     }
     fn description(self) -> &'static str {
         match self {
+            Self::Cache => media_browser::ui_text!(cache_desc),
             Self::General => media_browser::ui_text!(msg_1157904c1df6),
             Self::Appearance => media_browser::ui_text!(msg_81ad5e58049e),
             Self::Video => media_browser::ui_text!(msg_8690bfce38f7),
@@ -88,6 +93,7 @@ pub(super) struct Workspace {
     pub(super) focus_search: bool,
     pub settings_rect: Option<Rect>,
     pub command_rect: Option<Rect>,
+    pub command_dismiss: Option<Rect>,
     pub category_regions: Vec<(Category, Rect)>,
     pub auto_fold_checkbox: Option<Rect>,
 }
@@ -153,7 +159,7 @@ fn entries() -> Vec<Entry> {
             group: media_browser::ui_text!(msg_a8c81f93f2e0),
             aliases: "all media quanbu",
             key: "",
-            icon: Glyph::Photo,
+            icon: Glyph::Restore,
         },
         Entry {
             action: Images,
@@ -288,6 +294,7 @@ fn entries() -> Vec<Entry> {
     .chain(Category::ALL.into_iter().map(|c| Entry {
         action: Settings(c),
         title: match c {
+            Category::Cache => media_browser::ui_text!(cache_nav),
             Category::General => media_browser::ui_text!(msg_4282571f76d4),
             Category::Appearance => media_browser::ui_text!(msg_5b325bdcdc15),
             Category::Video => media_browser::ui_text!(msg_520ae130476a),
@@ -297,6 +304,7 @@ fn entries() -> Vec<Entry> {
         },
         group: media_browser::ui_text!(msg_57907a69fc5a),
         aliases: match c {
+            Category::Cache => "storage cache huancun",
             Category::General => "settings general shezhi changgui",
             Category::Appearance => "appearance theme waiguan",
             Category::Video => "settings playback bofang",
@@ -330,10 +338,10 @@ fn fuzzy_score(query: &str, text: &str) -> Option<usize> {
     }
     Some(score)
 }
-fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(14.);
-    ui.label(egui::RichText::new(title).strong());
-    ui.add_space(5.);
+pub(super) fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(10.);
+    ui.label(egui::RichText::new(title).size(13.).strong());
+    ui.add_space(2.);
     egui::Frame::new()
         .fill(SURFACE)
         .stroke(egui::Stroke::new(1.,super::modern_ui::BORDER.gamma_multiply(0.8)))
@@ -556,7 +564,8 @@ impl Browser {
                         .show(ui, |ui| {
                             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                                 ui.set_width((width - nav_width - 72.).max(160.));
-                                egui::ScrollArea::both()
+                                egui::ScrollArea::vertical()
+                                    .auto_shrink([false, false])
                                     .max_width((width - nav_width - 72.).max(160.))
                                     .id_salt(("preferences-content", self.workspace.category as u8))
                                     .max_height(height - 158.)
@@ -604,9 +613,15 @@ impl Browser {
     fn cache_settings(&mut self, ui: &mut egui::Ui) {
         use media_browser::ui_text as tr;
         let storage = &mut self.storage;
-        ui.weak(tr!(cache_current));
-        let path=display_path(&storage.cache);
-        ui.add(egui::Label::new(&path).truncate().selectable(true)).on_hover_text(path);
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(tr!(cache_current));
+            if !storage.fallback && !storage.explicit && storage.custom.is_none() && !storage.pending {
+                hint(ui, tr!(cache_default));
+            }
+        });
+        let path = display_path(&storage.cache);
+        ui.add(egui::Label::new(egui::RichText::new(&path).size(12.)).wrap().selectable(true));
+        ui.add_space(4.);
         if storage.explicit {
             ui.weak(tr!(cache_override));
             return;
@@ -638,15 +653,19 @@ impl Browser {
             ui.add(egui::Label::new(next.as_deref().map(display_path).unwrap_or_else(|| tr!(cache_default).to_owned())).wrap());
         }
         if let Some(e) = &storage.error { ui.colored_label(super::modern_ui::WARNING, e); }
-        ui.weak(tr!(cache_note));
-        self.cache_panel.show(ui, storage, &self.thumbnails);
+        ui.add_space(3.);
+        ui.small(tr!(cache_note));
     }
     fn preferences_page(&mut self, ui: &mut egui::Ui) {
         match self.workspace.category {
-            Category::General => {
-                ui.weak(format!("Glimpse {}", env!("CARGO_PKG_VERSION")));
-                self.language_settings(ui);
+            Category::Cache => {
                 section(ui, media_browser::ui_text!(cache_section), |ui| self.cache_settings(ui));
+                if !self.storage.explicit {
+                    self.cache_panel.show(ui, &mut self.storage, &self.thumbnails);
+                }
+            }
+            Category::General => {
+                section(ui, media_browser::ui_text!(cache_system), |ui| self.language_settings(ui));
                 section(ui, media_browser::ui_text!(msg_1bd55f256f49), |ui| {
                     ui.checkbox(&mut self.pinned, media_browser::ui_text!(msg_e775e58960cf));
                     let response = ui.checkbox(
@@ -676,6 +695,8 @@ impl Browser {
                     }
                     ui.weak(media_browser::ui_text!(msg_ea7f6c178c19));
                 });
+                ui.add_space(8.);
+                ui.small(format!("Glimpse {}", env!("CARGO_PKG_VERSION")));
             }
             Category::Appearance => {
                 section(ui, media_browser::ui_text!(msg_785d65c70fde), |ui| {
@@ -879,7 +900,7 @@ impl Browser {
     }
     fn command_ui(&mut self, ctx: &egui::Context) {
         let mut chosen = None;
-        let width = (ctx.content_rect().width() - 48.).clamp(290., 640.);
+        let width = (ctx.content_rect().width() - 48.).clamp(290., 536.);
         let up = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
         let down = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
         let enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
@@ -891,28 +912,30 @@ impl Browser {
             .show(ctx, |ui| {
                 ui.set_width(width);
                 egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(16, 13))
+                    .inner_margin(egui::Margin::symmetric(16, 9))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (r, _) =
-                                ui.allocate_exact_size(egui::vec2(20., 24.), egui::Sense::hover());
-                            super::icons::paint(ui.painter(), r, Glyph::Search, MUTED);
-                            let edit = ui.add_sized(
-                                [ui.available_width() - 55., 30.],
-                                egui::TextEdit::singleline(&mut self.workspace.query)
-                                    .frame(egui::Frame::NONE)
-                                    .font(egui::FontId::proportional(17.))
-                                    .hint_text(media_browser::ui_text!(msg_888c641e1b27)),
-                            );
-                            if self.workspace.focus_search {
-                                edit.request_focus();
-                                self.workspace.focus_search = false;
-                            }
-                            if edit.changed() {
-                                self.workspace.selected = 0;
-                            }
-                            hint(ui, "Esc");
-                        });
+                        // One fixed row: the right inset matches the footer, independently of
+                        // the editor's intrinsic width, language and DPI.
+                        let (row, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.), egui::Sense::hover());
+                        let icon = Rect::from_center_size(row.left_center() + egui::vec2(11., 0.), Vec2::splat(20.));
+                        super::icons::paint(ui.painter(), icon, Glyph::Search, MUTED);
+                        let esc = Rect::from_center_size(row.right_center() - egui::vec2(18., 0.), egui::vec2(36., 28.));
+                        let dismiss = ui.put(esc, egui::Button::new(egui::RichText::new("Esc").size(11.).color(MUTED))
+                            .fill(SURFACE).stroke(egui::Stroke::NONE).corner_radius(5.));
+                        self.workspace.command_dismiss = Some(dismiss.rect);
+                        if dismiss.clicked() { self.workspace.command_open = false; }
+                        let field = Rect::from_min_max(row.min + egui::vec2(31., 0.), egui::pos2(esc.left() - 10., row.bottom()));
+                        let edit = ui.put(field, egui::TextEdit::singleline(&mut self.workspace.query)
+                            .frame(egui::Frame::NONE)
+                            .margin(egui::Margin::ZERO)
+                            .align(egui::Align2::LEFT_CENTER)
+                            .font(egui::FontId::proportional(14.))
+                            .hint_text(media_browser::ui_text!(msg_888c641e1b27)));
+                        if self.workspace.focus_search {
+                            edit.request_focus();
+                            self.workspace.focus_search = false;
+                        }
+                        if edit.changed() { self.workspace.selected = 0; }
                     });
                 ui.separator();
                 let mut results: Vec<_> = entries()
@@ -941,13 +964,16 @@ impl Browser {
                         self.workspace.selected =
                             (self.workspace.selected + results.len() - 1) % results.len();
                     }
+                    let rows = ((ctx.content_rect().height() - 150.) / 40.).floor().clamp(2., 9.);
                     egui::ScrollArea::vertical()
-                        .max_height((ctx.content_rect().height() - 210.).clamp(110., 390.))
+                        .id_salt("command-results")
+                        .max_height(rows * 40. + 10.)
                         .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.;
                             egui::Frame::new().inner_margin(7.).show(ui, |ui| {
                                 for (index, (_, _, entry)) in results.iter().enumerate() {
                                     let (r, response) = ui.allocate_exact_size(
-                                        egui::vec2(width - 14., 46.),
+                                        egui::vec2(ui.available_width(), 36.),
                                         egui::Sense::click(),
                                     );
                                     if response.hovered()
@@ -965,10 +991,7 @@ impl Browser {
                                     }
                                     super::icons::paint(
                                         ui.painter(),
-                                        Rect::from_min_size(
-                                            r.min + egui::vec2(10., 14.),
-                                            egui::vec2(20., 20.),
-                                        ),
+                                        Rect::from_center_size(r.left_center() + egui::vec2(20., 0.5), Vec2::splat(20.)),
                                         entry.icon,
                                         if selected {
                                             self.workspace.appearance.accent()
@@ -976,31 +999,30 @@ impl Browser {
                                             MUTED
                                         },
                                     );
-                                    ui.painter().text(
-                                        r.min + egui::vec2(43., 9.),
-                                        egui::Align2::LEFT_TOP,
-                                        entry.title,
-                                        egui::FontId::proportional(13.),
-                                        super::modern_ui::TEXT,
-                                    );
-                                    ui.painter().text(
-                                        r.min + egui::vec2(43., 27.),
-                                        egui::Align2::LEFT_TOP,
-                                        entry.group,
-                                        egui::FontId::proportional(10.),
-                                        MUTED,
-                                    );
-                                    ui.painter().text(
-                                        r.right_center() - egui::vec2(12., 0.),
-                                        egui::Align2::RIGHT_CENTER,
-                                        match entry.action {
-                                            Command::Next => self.shortcuts.next.label(),
-                                            Command::Previous => self.shortcuts.previous.label(),
-                                            _ => entry.key,
-                                        },
-                                        egui::FontId::proportional(11.),
-                                        MUTED,
-                                    );
+                                    let key = match entry.action {
+                                        Command::Next => self.shortcuts.next.label(),
+                                        Command::Previous => self.shortcuts.previous.label(),
+                                        _ => entry.key,
+                                    };
+                                    let mut right = r.right() - 12.;
+                                    if !key.is_empty() {
+                                        let galley = ui.painter().layout_no_wrap(key.to_owned(), egui::FontId::proportional(11.), super::modern_ui::TEXT);
+                                        let badge = Rect::from_min_size(egui::pos2(right - galley.size().x - 12., r.center().y - 10.),
+                                            egui::vec2(galley.size().x + 12., 20.));
+                                        ui.painter().rect_filled(badge, 4., SURFACE);
+                                        ui.painter().galley(badge.center() - galley.size() * 0.5, galley, super::modern_ui::TEXT);
+                                        right = badge.left() - 12.;
+                                    }
+                                    if key.is_empty() || r.width() > 420. {
+                                        let group = ui.painter().text(egui::pos2(right, r.center().y), egui::Align2::RIGHT_CENTER,
+                                            entry.group, egui::FontId::proportional(11.), MUTED);
+                                        right = group.left() - 10.;
+                                    }
+                                    let text_area = Rect::from_min_max(r.min + egui::vec2(40.,0.), egui::pos2(right, r.bottom()));
+                                    let title = ui.painter().with_clip_rect(text_area.intersect(ui.clip_rect())).text(
+                                        text_area.left_center() - egui::vec2(0., 0.5), egui::Align2::LEFT_CENTER, entry.title,
+                                        egui::FontId::proportional(13.), super::modern_ui::TEXT);
+                                    if title.width() > text_area.width() { response.clone().on_hover_text(entry.title); }
                                     if selected && (up || down) {
                                         ui.scroll_to_rect(r, Some(egui::Align::Center));
                                     }
@@ -1019,7 +1041,7 @@ impl Browser {
                     .inner_margin(egui::Margin::symmetric(16, 8))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.weak(media_browser::ui_text!(msg_928f87d4507b));
+                            ui.weak(format!("{}  ·  {}", media_browser::ui_text!(msg_928f87d4507b), results.len()));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -1119,7 +1141,11 @@ mod tests {
     fn preferences_compatibility_and_safe_catalog() {
         let v: Appearance = serde_json::from_str("{}").unwrap();
         assert!(!v.compact);
-        assert_eq!(entries().len(), 25);
+        assert_eq!(entries().len(), 26);
+        let cache: Vec<_> = entries().into_iter()
+            .filter(|e| e.action == Command::Settings(Category::Cache)).collect();
+        assert_eq!(cache.len(), 1);
+        assert!(fuzzy_score("cache", cache[0].aliases).is_some());
         let bindings: Vec<_> = entries().into_iter().filter(|e| e.key == "Ctrl+C").map(|e|e.action).collect();
         assert_eq!(bindings, [Command::CopyFiles]);
         assert!(entries().iter().any(|e|e.action == Command::Copy && e.key.is_empty()));

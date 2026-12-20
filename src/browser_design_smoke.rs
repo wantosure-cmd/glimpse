@@ -356,7 +356,18 @@ impl DesignSmoke {
                     self.click(pin.center());
                 }
                 8 => self.click(settings.center()),
-                9 | 11 => self.key(egui::Key::Escape, false),
+                9 => self.key(egui::Key::Escape, false),
+                11 => {
+                    let (Some(button), Some(panel)) = (b.workspace.command_dismiss, b.workspace.command_rect) else {
+                        self.finish(ctx, Some("Missing command dismiss button"));
+                        return;
+                    };
+                    if !(14.0..=19.0).contains(&(panel.right() - button.right())) {
+                        self.finish(ctx, Some("Command dismiss right inset mismatch"));
+                        return;
+                    }
+                    self.click(button.center());
+                }
                 10 => self.click(search.center()),
                 _ => {}
             }
@@ -529,7 +540,7 @@ impl DesignSmoke {
                 {
                     Some("modal input leaked into media operations")
                 } else {
-                    b.workspace.category = workspace_ui::Category::Appearance;
+                    b.workspace.category = workspace_ui::Category::Cache;
                     ctx.set_zoom_factor(1. / ctx.native_pixels_per_point().unwrap_or(1.));
                     None
                 }

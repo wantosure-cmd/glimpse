@@ -392,56 +392,69 @@ impl Panel {
             self.run(s, None, ctx.clone());
         }
         let busy = self.rx.is_some();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr!(cache_limit));
-            let draft = self.draft.get_or_insert(s.limit_mib);
-            ui.add_enabled(
-                !busy,
-                egui::DragValue::new(draft)
-                    .range(128..=65536)
-                    .speed(64)
-                    .suffix(" MiB"),
-            );
-            if ui
-                .add_enabled(
-                    !busy && *draft != s.limit_mib,
-                    egui::Button::new(tr!(cache_apply)),
-                )
-                .clicked()
-            {
-                match s.set_limit(*draft) {
-                    Ok(()) => {
-                        thumbs.set_budget(s.limit_mib * MIB, true);
-                        self.error = None;
+        super::workspace_ui::section(ui, tr!(cache_usage), |ui| {
+            if let Some(summary) = &self.summary {
+                let u = &summary.current;
+                let total = u.png + u.side + u.index;
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(tr!(cache_sum));
+                    ui.label(egui::RichText::new(mib(total)).size(17.).strong());
+                    if ui.add_enabled(!busy, egui::Button::new(tr!(cache_refresh))).clicked() {
+                        self.run(s, None, ctx.clone());
                     }
-                    Err(e) => self.error = Some(e.to_string()),
-                }
-            }
-            if ui
-                .add_enabled(!busy, egui::Button::new(tr!(cache_refresh)))
-                .clicked()
-            {
+                });
+            } else if !busy && ui.button(tr!(cache_refresh)).clicked() {
                 self.run(s, None, ctx.clone());
             }
+            if let Some(summary) = &self.summary {
+                let u = &summary.current;
+                ui.add_space(4.);
+                egui::Grid::new("cache-breakdown").spacing([18., 5.]).show(ui, |ui| {
+                    ui.weak(tr!(cache_png));
+                    ui.label(format!("{}  ({})", mib(u.png + u.side), u.count));
+                    ui.end_row();
+                    ui.weak(tr!(cache_db));
+                    ui.label(mib(u.index));
+                    ui.end_row();
+                });
+                ui.add_space(5.);
+                ui.separator();
+                ui.add_space(4.);
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr!(cache_limit));
+                let draft = self.draft.get_or_insert(s.limit_mib);
+                ui.add_enabled(
+                    !busy,
+                    egui::DragValue::new(draft)
+                        .range(128..=65536)
+                        .speed(64)
+                        .suffix(" MiB"),
+                );
+                if ui
+                    .add_enabled(
+                        !busy && *draft != s.limit_mib,
+                        egui::Button::new(tr!(cache_apply)),
+                    )
+                    .clicked()
+                {
+                    match s.set_limit(*draft) {
+                        Ok(()) => {
+                            thumbs.set_budget(s.limit_mib * MIB, true);
+                            self.error = None;
+                        }
+                        Err(e) => self.error = Some(e.to_string()),
+                    }
+                }
+            });
+            if let Some(summary) = &self.summary {
+                let ratio = summary.current.png as f32 / (s.limit_mib * MIB) as f32;
+                ui.add(egui::ProgressBar::new(ratio).desired_height(5.).fill(ui.visuals().selection.stroke.color));
+            }
+            ui.small(tr!(cache_cap_hint));
         });
-        ui.weak(tr!(cache_cap_hint));
         let mut start = None;
         if let Some(summary) = &self.summary {
-            let u = &summary.current;
-            ui.label(format!(
-                "{} {}   ·   {} {} ({})   ·   {} {}",
-                tr!(cache_sum),
-                mib(u.png + u.side + u.index),
-                tr!(cache_png),
-                mib(u.png + u.side),
-                u.count,
-                tr!(cache_db),
-                mib(u.index)
-            ));
-            ui.add(
-                egui::ProgressBar::new(u.png as f32 / (s.limit_mib * MIB) as f32)
-                    .desired_height(5.),
-            );
             if !busy {
                 if let Some(r) = &summary.report {
                     ui.label(format!(
@@ -457,31 +470,29 @@ impl Panel {
                     ));
                 }
                 for (src, u) in &summary.sources {
-                    ui.label(format!(
-                        "{}   ·   {}   ·   {} {}",
-                        tr!(cache_old),
-                        mib(u.png + u.side + u.index),
-                        tr!(cache_png),
-                        u.count
-                    ));
-                    let path=src.to_string_lossy();
-                    ui.add(egui::Label::new(egui::RichText::new(path.as_ref()).weak()).truncate()).on_hover_text(path.as_ref());
-                    if self.confirm.as_ref() == Some(src) {
-                        ui.label(tr!(cache_warning));
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.button(tr!(cache_yes)).clicked() {
-                                start = Some(src.clone());
-                            }
-                            if ui.button(tr!(cache_abort)).clicked() {
-                                self.confirm = None;
-                            }
-                        });
-                    } else if ui
-                        .add_enabled(!s.pending, egui::Button::new(tr!(cache_move)))
-                        .clicked()
-                    {
-                        self.confirm = Some(src.clone());
-                    }
+                    let header = format!("{}   ·   {}   ·   {} {}", tr!(cache_old),
+                        mib(u.png + u.side + u.index), tr!(cache_png), u.count);
+                    ui.add_space(8.);
+                    egui::CollapsingHeader::new(header).id_salt(src).show(ui, |ui| {
+                        let path=src.to_string_lossy();
+                        ui.add(egui::Label::new(egui::RichText::new(path.as_ref()).weak()).truncate()).on_hover_text(path.as_ref());
+                        if self.confirm.as_ref() == Some(src) {
+                            ui.label(tr!(cache_warning));
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button(tr!(cache_yes)).clicked() {
+                                    start = Some(src.clone());
+                                }
+                                if ui.button(tr!(cache_abort)).clicked() {
+                                    self.confirm = None;
+                                }
+                            });
+                        } else if ui
+                            .add_enabled(!s.pending, egui::Button::new(tr!(cache_move)))
+                            .clicked()
+                        {
+                            self.confirm = Some(src.clone());
+                        }
+                    });
                 }
             }
         }

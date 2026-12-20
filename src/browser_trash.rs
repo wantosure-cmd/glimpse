@@ -508,12 +508,14 @@ impl Browser {
     }
     pub(super) fn trash_ui(&mut self, ctx: &egui::Context) {
         self.trash_undo_panel=None;self.trash_undo_button=None;
+        // Leave room for the status bar or the detail transport and filmstrip.
+        let inset = if self.detail.is_some() { 96. } else { 34. };
         if let Some(pending)=&self.pending_trash {
             let seconds=pending.deadline.saturating_duration_since(Instant::now()).as_secs_f32().ceil() as u32;
             let mut undo=false;
             let panel=egui::Area::new(egui::Id::unique("media-delete-undo"))
                 .order(egui::Order::Tooltip).movable(false)
-                .anchor(egui::Align2::RIGHT_TOP,egui::vec2(-12.,48.)).show(ctx,|ui| {
+                .anchor(egui::Align2::CENTER_BOTTOM,egui::vec2(0.,-inset)).show(ctx,|ui| {
                     modern_ui::toast_frame(ui.style()).show(ui,|ui| {
                         ui.horizontal(|ui| {
                             ui.label(media_browser::ui_format!(msg_media_delete_undo,count=pending.requests.iter().filter(|r| !r.directory).count()+pending.folder_paths.len(),seconds=seconds));
@@ -535,10 +537,10 @@ impl Browser {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         if let Some(op) = &self.trash_operation {
-            let offset = self.trash_undo_panel.map_or(48., |r| r.bottom() - ctx.content_rect().top() + 8.);
+            let offset = self.trash_undo_panel.map_or(inset, |r| ctx.content_rect().bottom() - r.top() + 8.);
             egui::Area::new(egui::Id::unique("recycle-progress"))
                 .order(egui::Order::Tooltip)
-                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12., offset))
+                .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0., -offset))
                 .interactable(false)
                 .show(ctx, |ui| {
                     modern_ui::toast_frame(ui.style()).show(ui, |ui| {

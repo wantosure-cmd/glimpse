@@ -145,7 +145,7 @@ impl Browser {
             p.set("audio-delay", "0")?;
             p.set("sub-delay", "0")?;
             self.actions.delay = [0;2];
-            p.load(&record.file.path)?;
+            p.load_sized(&record.file.path, record.width.zip(record.height))?;
             self.seeks.begin_load(record.id);
             self.seek_flight = None;
             self.resume_pending = self
@@ -244,6 +244,7 @@ impl Browser {
                     let volume = (self.volume + delta).clamp(0., 400.);
                     player.lock().unwrap().set("volume", &volume.to_string())?;
                     self.volume = volume;
+                    self.volume_changed_at = Some(Instant::now());
                     Ok(media_browser::ui_format!(video_volume_notice, volume=volume))
                 }
                 Key::ToggleMute => {
@@ -299,8 +300,12 @@ impl Browser {
             self.restore_flight = false;
             return;
         }
-        if !ready && self.load_started.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(50));
+        // libmpv render wakeups do not cover asynchronous property notifications.
+        // Poll promptly only during startup, then return to the normal cadence.
+        if self.player_media.is_some() && (self.load_started.is_some() || p.load_age() < Duration::from_millis(200))
+            && !p.has_presented_frame() && p.error().is_none() {
+            let delay = if p.load_age() < Duration::from_millis(200) { 5 } else { 50 };
+            ctx.request_repaint_after(Duration::from_millis(delay));
         }
         if ready {
             self.load_started = None;
@@ -407,11 +412,13 @@ impl Browser {
             self.preview_idle = Some(Instant::now());
         }
         if candidate != self.hover_candidate.map(|(id, _)| id) {
+            self.video_prefetch.cancel();
             self.hover_candidate = candidate.map(|id| (id, Instant::now()));
         }
         if let Some((id, since)) = self.hover_candidate {
             if self.preview_active != Some(id) {
                 if since.elapsed() >= Duration::from_millis(400) {
+                    self.video_prefetch.cancel();
                     self.last_hover_delay_ms = Some(since.elapsed().as_secs_f64() * 1000.);
                     let record = self
                         .prepared
@@ -426,9 +433,23 @@ impl Browser {
                         ctx.request_repaint();
                     }
                 } else {
-                    ctx.request_repaint_after(
-                        Duration::from_millis(400).saturating_sub(since.elapsed()),
-                    );
+                    // Use the stable part of the existing hover delay for local I/O.
+                    let elapsed = since.elapsed();
+                    if elapsed >= Duration::from_millis(160) {
+                        if let Some(p) = &self.prepared
+                            && !media_browser::media_path::virtual_hint(&p.snapshot.root)
+                            && self.trash_operation.is_none() && self.rotation.is_none()
+                            && self.player_media != Some(id)
+                            && let Some(i) = p.lookup.get(&id)
+                        {
+                            let file = &p.snapshot.files[*i].file;
+                            let wake = ctx.clone();
+                            self.video_prefetch.preview(file.path.clone(), file.fingerprint.clone(), move || wake.request_repaint());
+                        }
+                    } else {
+                        ctx.request_repaint_after(Duration::from_millis(160) - elapsed);
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(400).saturating_sub(elapsed));
                 }
             }
         }
@@ -514,6 +535,7 @@ impl Browser {
                     if delta.y!=0. {
                         let steps=match unit {egui::MouseWheelUnit::Line=>delta.y, egui::MouseWheelUnit::Point=>delta.y/40., egui::MouseWheelUnit::Page=>delta.y.signum()};
                         self.volume=(self.volume+steps*5.).clamp(0.,400.);
+                        self.volume_changed_at = Some(Instant::now());
                         if let Some(p)=&self.player {let _=p.lock().unwrap().set("volume",&self.volume.to_string());}
                         ctx.request_repaint();
                         continue;

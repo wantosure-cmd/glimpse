@@ -188,6 +188,22 @@ pub(super) fn media_badge(ui: &egui::Ui, card: Rect, label: &str) {
 }
 
 /// Shared compact, translucent feedback surface. Painter-only: never captures input.
+pub(super) fn playback_loading(ui: &egui::Ui, bounds: Rect) {
+    if bounds.width() < 36. || bounds.height() < 36. { return; }
+    let painter = ui.painter().with_clip_rect(bounds);
+    let label = painter.layout_no_wrap(media_browser::ui_text!(msg_13e5048c59b9).into(),
+        egui::FontId::proportional(12.), TEXT);
+    let wide = bounds.width() >= (label.size().x + 76.).max(192.) && bounds.height() >= 96.;
+    let size = if wide { egui::vec2(label.size().x + 46., 32.) } else { Vec2::splat(28.) };
+    let badge = Rect::from_center_size(bounds.center(), size);
+    painter.rect_filled(badge, 14., Color32::from_black_alpha(175));
+    let center = if wide {
+        painter.galley(badge.left_center() + egui::vec2(32., -label.size().y * 0.5), label, TEXT);
+        badge.left_center() + egui::vec2(16., 0.)
+    } else { badge.center() };
+    egui::Spinner::new().size(14.).color(PRIMARY).paint_at(ui, Rect::from_center_size(center, Vec2::splat(16.)));
+}
+
 pub(super) fn paint_notice(painter:&egui::Painter,bounds:Rect,anchor:Pos2,align:egui::Align2,text:&str,glyph:icons::Glyph)->Rect {
     let font=egui::FontId::proportional(14.);
     let width=(bounds.width()-64.).clamp(80.,360.);
@@ -204,6 +220,21 @@ pub(super) fn paint_notice(painter:&egui::Painter,bounds:Rect,anchor:Pos2,align:
 pub(super) fn notice_undo(ui:&mut egui::Ui)->egui::Response {
     ui.add(egui::Button::new(egui::RichText::new(media_browser::ui_text!(msg_6b5819895525)).color(PRIMARY).strong())
         .fill(Color32::from_rgba_unmultiplied(177,160,231,25)).stroke(egui::Stroke::NONE).corner_radius(8.))
+}
+
+/// Paint above the rail without adding a hit target or shifting playback controls.
+pub(super) fn volume_feedback(ui: &egui::Ui, anchor: Rect, volume: f32, changed: Option<Instant>, hover: bool) {
+    let remaining = changed.map(|t| Duration::from_millis(1200).saturating_sub(t.elapsed())).unwrap_or_default();
+    if !hover && remaining.is_zero() { return; }
+    if !remaining.is_zero() { ui.ctx().request_repaint_after(remaining); }
+    let screen = ui.ctx().content_rect();
+    let center = egui::pos2(anchor.center().x.clamp(screen.left()+32., screen.right().max(screen.left()+64.)-32.),
+        (anchor.top() - 19.).max(screen.top()+14.));
+    let badge = Rect::from_center_size(center, egui::vec2(56., 24.));
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("volume-level")));
+    painter.rect_filled(badge, 7., Color32::from_black_alpha(225));
+    painter.rect_stroke(badge, 7., egui::Stroke::new(1., BORDER), egui::StrokeKind::Inside);
+    painter.text(center, egui::Align2::CENTER_CENTER, format!("{volume:.0}%"), egui::FontId::proportional(13.), Color32::WHITE);
 }
 
 /// Common 0-100% range owns 70% of the rail; gain boost owns the remaining 30%.
@@ -232,5 +263,31 @@ mod volume_scale_tests {
         for i in 0..=400 {let v=i as f32;assert!((position_volume(volume_position(v))-v).abs()<0.001);}
         assert_eq!(position_volume(-1.),0.);assert_eq!(position_volume(2.),400.);
         assert_eq!(volume_position(f32::NAN),0.);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn narrow_playback_overlay_never_stacks_characters() {
+    for (size, expected_text) in [([32., 64.], 0), ([128., 228.], 0), ([320., 180.], 1)] {
+        let ctx = egui::Context::default();
+        let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::from(size));
+        let mut output = ctx.run_pass(Default::default(), |ctx| {
+            let ui = egui::Ui::new(ctx.clone(), egui::Id::unique("loading-test"),
+                egui::UiBuilder::new().max_rect(bounds));
+            playback_loading(&ui, bounds);
+        });
+        output.textures_delta.clear();
+        let mut labels = 0;
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                assert_eq!(text.galley.rows.len(), 1);
+                labels += 1;
+            }
+        }
+        assert_eq!(labels, expected_text);
+        if size[0] == 128. {
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.rect.size() == Vec2::splat(28.))));
+        }
     }
 }

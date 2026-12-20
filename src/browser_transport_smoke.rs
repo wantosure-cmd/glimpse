@@ -186,6 +186,9 @@ impl TransportSmoke {
                     _=>p.number("time-pos").is_some_and(|v|v<1.5) && !p.paused_intent(),
                 };drop(p);
                 if !matched {if self.at.elapsed()>Duration::from_secs(4) {return Err(format!("Key {key:?} case {} not applied",self.case));}return Ok(());}
+                if kind == 1 && key == K::ArrowUp && !repeat {
+                    b.snapshot_image(ctx, if self.round == 0 { "volume-window.png" } else { "volume-fullscreen.png" });
+                }
                 self.capture(b,&format!("key-{key:?}"));self.case+=1;self.sent=false;
             }
             4=>{

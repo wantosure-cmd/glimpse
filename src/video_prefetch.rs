@@ -66,6 +66,14 @@ impl VideoPrefetch {
                 512 * 1024
             },
         };
+        self.enqueue(request, wake);
+    }
+
+    pub fn preview(&mut self, path: PathBuf, version: Fingerprint, wake: impl Fn() + Send + 'static) {
+        self.enqueue(Request { path, version, head: 384 * 1024, tail: 128 * 1024 }, wake);
+    }
+
+    fn enqueue(&mut self, request: Request, wake: impl Fn() + Send + 'static) {
         let mut state = self.shared.0.lock().unwrap();
         if state.last.as_ref() == Some(&request) {
             return;
@@ -137,6 +145,14 @@ impl Drop for VideoPrefetch {
         // Detach rather than freeze application exit on a blocked cloud filesystem read.
     }
 }
+// Get both container headers into the OS cache first. A quick switch can
+// cancel the remaining payload without missing the MP4 index at the end.
+fn ranges(length: u64, head: u64, tail: u64) -> [(u64, u64); 3] {
+    let head = length.min(head);
+    let tail_start = length.saturating_sub(tail).max(head);
+    let prefix = head.min(256 * 1024);
+    [(0, prefix), (tail_start, length - tail_start), (prefix, head - prefix)]
+}
 fn warm(request: &Request, valid: impl Fn() -> bool) -> std::io::Result<u64> {
     if !valid() {
         return Ok(0);
@@ -148,11 +164,10 @@ fn warm(request: &Request, valid: impl Fn() -> bool) -> std::io::Result<u64> {
     }
     let mut file = File::open(&path)?;
     let length = version.bytes;
-    let head = length.min(request.head);
-    let tail_start = length.saturating_sub(request.tail).max(head);
     let mut buffer = [0u8; 64 * 1024];
     let mut count = 0;
-    for (offset, mut remaining) in [(0, head), (tail_start, length - tail_start)] {
+    for (offset, mut remaining) in ranges(length, request.head, request.tail) {
+        if remaining == 0 { continue; }
         if !valid() {
             return Ok(0);
         }
@@ -176,6 +191,17 @@ fn warm(request: &Request, valid: impl Fn() -> bool) -> std::io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn index_is_early_and_reads_do_not_overlap() {
+        let k = 1024;
+        assert_eq!(ranges(8192*k, 4096*k, 512*k), [(0,256*k),(7680*k,512*k),(256*k,3840*k)]);
+        for size in [0, 42, 256*k, 4096*k, 4352*k, 8192*k] {
+            let spans = ranges(size, 4096*k, 512*k);
+            assert_eq!(spans.iter().map(|(_,len)| len).sum::<u64>(), size.min(4608*k));
+            assert!(spans.iter().all(|(start,len)| start+len <= size));
+            assert!(spans[2].0 + spans[2].1 <= spans[1].0);
+        }
+    }
     #[test]
     fn bounded_head_tail_cancellation_and_stale_version_are_read_only() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

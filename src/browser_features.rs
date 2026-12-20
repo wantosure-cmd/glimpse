@@ -181,7 +181,8 @@ impl Browser {
                 } else {
                     media_browser::ui_text!(msg_60a53514eb92)
                 })
-                .icon(icons::Glyph::Star),
+                .icon(icons::Glyph::Star)
+                .key("Ctrl+D"),
             )
             .clicked()
         {
@@ -299,6 +300,7 @@ impl Browser {
     }
     pub(super) fn bottom_status_bar(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().interact_size.y = 20.;
+        ui.style_mut().override_font_id = Some(egui::FontId::proportional(12.));
         ui.horizontal(|ui| {
             let stats_width = if ui.available_width() < 470. { 0. } else { 238. };
             let left_width =
@@ -466,8 +468,7 @@ impl Browser {
         response.on_hover_text(label)
     }
     pub(super) fn language_settings(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(media_browser::ui_text!(msg_121918175edd));
+        ui.horizontal_wrapped(|ui| {
             for (code, label) in [
                 ("zh-CN", media_browser::ui_text!(msg_9937e365aaf3)),
                 ("en", "English"),

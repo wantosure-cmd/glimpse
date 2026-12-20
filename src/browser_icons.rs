@@ -171,7 +171,9 @@ pub(super) fn paint_window_control(
     let r = icon_visual_rect(hit);
     let enabled = ui.is_enabled();
     if enabled && (hovered || focused) {
-        ui.painter().rect_filled(r, super::modern_ui::CONTROL_RADIUS, super::modern_ui::ICON_HOVER);
+        ui.painter().rect_filled(r, super::modern_ui::CONTROL_RADIUS,
+            if glyph == Glyph::Close { Color32::from_rgb(205, 36, 54) }
+            else { super::modern_ui::ICON_HOVER });
     }
     if enabled && focused {
         ui.painter().rect_stroke(r, super::modern_ui::CONTROL_RADIUS,
@@ -179,7 +181,8 @@ pub(super) fn paint_window_control(
     }
     paint(ui.painter(), r, glyph, if !enabled {
         super::modern_ui::MUTED.gamma_multiply(0.45)
-    } else if hovered || focused { super::modern_ui::TEXT } else { super::modern_ui::MUTED });
+    } else if glyph == Glyph::Close && (hovered || focused) { Color32::WHITE }
+    else if hovered || focused { super::modern_ui::TEXT } else { super::modern_ui::MUTED });
 }
 pub(super) fn window_button(ui: &mut egui::Ui, glyph: Glyph, label: &str) -> egui::Response {
     let (r, response) = ui.allocate_exact_size(egui::Vec2::splat(super::modern_ui::ICON_BUTTON_SIZE), egui::Sense::click());

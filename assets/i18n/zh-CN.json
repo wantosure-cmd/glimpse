@@ -2292,7 +2292,7 @@
       "format_template": true
     },
     "msg_5f90fbb83585": {
-      "text": "打开详情",
+      "text": "打开",
       "source": "打开详情",
       "references": [
         {
@@ -2376,7 +2376,7 @@
       "format_template": false
     },
     "msg_40755a95fb42": {
-      "text": "全选当前结果 · Ctrl+A",
+      "text": "全选当前结果",
       "source": "全选当前结果 · Ctrl+A",
       "references": [
         {
@@ -8670,7 +8670,7 @@
       "original_literals": []
     },
     "cache_note": {
-      "text": "缩略图和媒体索引存放在 GlimpseCache。更改后重启生效，新位置按需重建，原缓存保留。",
+      "text": "更换位置后重启生效。新缓存按需生成，原缓存保留。",
       "source": "缩略图和媒体索引存放在 GlimpseCache。更改后重启生效，新位置按需重建，原缓存保留。",
       "references": [],
       "original_literals": []
@@ -8900,6 +8900,36 @@
     "favorites_filter": {
       "text": "只看收藏",
       "source": "只看收藏",
+      "references": [],
+      "format_template": false
+    },
+    "media_duration": {
+      "text": "时长",
+      "source": "时长",
+      "references": [],
+      "format_template": false
+    },
+    "cache_nav": {
+      "text": "缓存管理",
+      "source": "缓存管理",
+      "references": [],
+      "format_template": false
+    },
+    "cache_usage": {
+      "text": "空间用量",
+      "source": "空间用量",
+      "references": [],
+      "format_template": false
+    },
+    "cache_desc": {
+      "text": "管理缩略图和媒体索引，原始照片与视频不受影响。",
+      "source": "管理缩略图和媒体索引，原始照片与视频不受影响。",
+      "references": [],
+      "format_template": false
+    },
+    "cache_system": {
+      "text": "界面语言",
+      "source": "界面语言",
       "references": [],
       "format_template": false
     }

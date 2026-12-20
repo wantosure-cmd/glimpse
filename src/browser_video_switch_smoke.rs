@@ -24,6 +24,7 @@ pub(super) struct VideoSwitchSmoke {
     rows: Vec<serde_json::Value>,
     initial_ms: Option<f64>,
     loading_ticks: usize,
+    warm_bytes: u64,
     init_recovery: bool,
     negative_retry_confirmed: bool,
     recovered: bool,
@@ -42,7 +43,7 @@ impl VideoSwitchSmoke {
     pub fn new(output: PathBuf, manifest: Option<PathBuf>) -> Self {
         Self { output, manifest, started: Instant::now(), at: Instant::now(), phase: 0,
             ids: vec![], paths: vec![], count: 20, current: 0, target: 0, forward: true,
-            queued: None, sent: None, rows: vec![], initial_ms: None, loading_ticks: 0,
+            queued: None, sent: None, rows: vec![], initial_ms: None, loading_ticks: 0, warm_bytes: 0,
             init_recovery: false, negative_retry_confirmed: false, recovered: false, click: None }
     }
     pub fn inject(&mut self, raw: &mut egui::RawInput) {
@@ -202,7 +203,7 @@ impl VideoSwitchSmoke {
                 else { self.rows.push(serde_json::json!({"index":self.rows.len(), "from":self.paths[self.current],
                     "to":self.paths[self.target], "direction":if self.forward {"next"} else {"previous"},
                     "input_to_ready_render_ms":elapsed, "mpv_first_ready_render_ms":player.first_ready_render_ms,
-                    "loading_ticks":self.loading_ticks, "time_pos":player.number("time-pos"),
+                    "prefetched_bytes": self.warm_bytes, "loading_ticks":self.loading_ticks, "time_pos":player.number("time-pos"),
                     "video_codec":player.text("video-codec"), "audio_codec":player.text("audio-codec-name")})); }
                 let _ = player.set("pause", "yes"); drop(player);
                 self.current = self.target; self.at = Instant::now(); self.phase = 4;
@@ -213,6 +214,10 @@ impl VideoSwitchSmoke {
                 if self.current == self.ids.len()-1 { self.forward = false; }
                 if self.current == 0 { self.forward = true; }
                 self.target = if self.forward {self.current+1} else {self.current-1};
+                let warm = b.video_prefetch.status();
+                self.warm_bytes = if warm.path.as_deref().is_some_and(|path| normalized(path) == normalized(&self.paths[self.target])) {
+                    warm.bytes
+                } else { 0 };
                 b.positions.remove(&self.ids[self.target]); self.sent = None; self.loading_ticks = 0;
                 self.queued = Some(if self.forward {egui::Key::PageDown} else {egui::Key::PageUp}); self.phase = 5;
             }

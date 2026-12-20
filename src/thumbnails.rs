@@ -720,6 +720,23 @@ fn decode_and_store(
     if let Some(pixels) = load_cached_thumbnail(job, &image_path, &meta_path, notify)? {
         return Ok(pixels);
     }
+    // On a small video cover miss, reuse a versioned list cover before
+    // starting a decoder. Keep only a small texture, without another disk copy.
+    if job.file.kind == MediaKind::Video && job.bucket == 256 && job.region.is_none() {
+        let mut larger = job.clone();
+        for bucket in [512, 1024] {
+            larger.bucket = bucket;
+            larger.decode_bucket = bucket;
+            let key = larger.key();
+            if let Some(mut hit) = load_cached_thumbnail(&larger,
+                &cache.join(format!("{key}.png")), &cache.join(format!("{key}.json")), notify)? {
+                if hit.image.width().max(hit.image.height()) > job.bucket {
+                    hit.image = fit_preview(&hit.image, job.bucket);
+                }
+                return Ok(hit);
+            }
+        }
+    }
     if job.file.kind == MediaKind::Image {
         let mut geometry = job.clone();
         geometry.bucket = 0;
@@ -2444,6 +2461,31 @@ mod tests {
         assert!(!done_rx.recv_timeout(Duration::from_secs(2)).unwrap());
         producer.join().unwrap();
         assert_eq!(shared.0.lock().unwrap().ready.len(), 8);
+    }
+    #[test]
+    fn filmstrip_reuses_versioned_video_cover_without_decoding_or_writing_another_copy() {
+        let root = fixture();
+        let path = root.join("sample.mp4");
+        std::fs::write(&path, b"not a decodable video").unwrap();
+        let small = job(path.clone());
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let state = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        let mut large = small.clone();
+        large.bucket = 512;
+        large.decode_bucket = 512;
+        let key = large.key();
+        let meta = ThumbMeta { animated: false, width: 1920, height: 1080, duration_ms: Some(1234) };
+        std::fs::write(cache.join(format!("{key}.json")), serde_json::to_vec(&meta).unwrap()).unwrap();
+        image::RgbaImage::new(512, 288).save(cache.join(format!("{key}.png"))).unwrap();
+        let hit = decode_job(&small, &cache, &state).unwrap();
+        assert!(hit.cache_hit);
+        assert_eq!(hit.image.dimensions(), (256, 144));
+        assert_eq!(hit.meta.duration_ms, Some(1234));
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 2);
+        std::fs::write(&path, b"changed").unwrap();
+        assert!(decode_job(&small, &cache, &state).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn warm_clear_preview_uses_real_bucket_and_corrupt_or_stale_cache_cannot_bypass_checks() {

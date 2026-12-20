@@ -927,7 +927,7 @@ impl Browser {
                 } else {
                     media_browser::ui_text!(msg_09418a2c64cb)
                 })
-                .icon(icons::Glyph::Select),
+                .icon(icons::Glyph::Square),
             )
             .clicked()
         {
@@ -937,7 +937,7 @@ impl Browser {
         if ui
             .add(
                 modern_ui::MenuAction::new(media_browser::ui_text!(msg_5bb55ae730fc))
-                    .icon(icons::Glyph::Select),
+                    .icon(icons::Glyph::Folder),
             )
             .clicked()
         {
@@ -959,32 +959,18 @@ impl Browser {
         if ui
             .add(
                 modern_ui::MenuAction::new(media_browser::ui_text!(msg_40755a95fb42))
-                    .icon(icons::Glyph::Select),
+                    .icon(icons::Glyph::Select).key("Ctrl+A"),
             )
             .clicked()
         {
             self.select_all();
             ui.close();
         }
-        if !self.selection.is_empty()
-            && ui
-                .add(
-                    modern_ui::MenuAction::new(media_browser::ui_format!(
-                        msg_73de815eb68f,
-                        self.selection.len()
-                    ))
-                    .icon(icons::Glyph::Copy),
-                )
-                .clicked()
-        {
-            self.copy_selected_files(false);
-            ui.close();
-        }
         ui.separator();
         if ui
             .add(
                 modern_ui::MenuAction::new(media_browser::ui_text!(msg_21e4ce11b88b))
-                    .icon(icons::Glyph::Folder),
+                    .icon(icons::Glyph::Search),
             )
             .clicked()
         {
@@ -996,7 +982,7 @@ impl Browser {
         if ui
             .add(
                 modern_ui::MenuAction::new(media_browser::ui_text!(msg_ac5a945b9b63))
-                    .icon(icons::Glyph::Copy),
+                    .icon(icons::Glyph::Link),
             )
             .clicked()
         {
@@ -1024,16 +1010,20 @@ impl Browser {
             ui.close();
         }
         ui.collapsing(media_browser::ui_text!(msg_bc74d94581c0), |ui| {
-            ui.label(media_browser::ui_format!(
-                msg_a51617f0545e,
-                record.file.fingerprint.bytes as f64 / 1_000_000.
-            ));
-            if let (Some(w), Some(h)) = (record.width, record.height) {
-                ui.label(media_browser::ui_format!(msg_2f2763d91d85, h = h, w = w));
-            }
-            if let Some(d) = record.duration_ms {
-                ui.label(media_browser::ui_format!(msg_054f7df5a21d, format_time(d)));
-            }
+            egui::Grid::new("media-info").spacing([16., 4.]).show(ui, |ui| {
+                let mut row = |label: &str, value: String| {
+                    ui.label(egui::RichText::new(label).color(MUTED).size(12.));
+                    ui.label(egui::RichText::new(value).size(12.));
+                    ui.end_row();
+                };
+                row(media_browser::ui_text!(file_bytes), format!("{:.2} MB", record.file.fingerprint.bytes as f64 / 1_000_000.));
+                if let (Some(w), Some(h)) = (record.width, record.height) {
+                    row(media_browser::ui_text!(file_pixels), format!("{w} × {h}"));
+                }
+                if let Some(d) = record.duration_ms {
+                    row(media_browser::ui_text!(media_duration), format_time(d));
+                }
+            });
         });
     }
     pub(super) fn preview_controls(&mut self, ui: &mut egui::Ui, id: MediaId, content: Rect) {
@@ -1134,8 +1124,13 @@ impl Browser {
                         self.preview_volume_rect=Some(volume.rect);
                         self.volume_regions.push(volume.rect.union(mute.rect));
                         if volume.changed() {
+                            self.volume_changed_at = Some(Instant::now());
                             let _ = p.set("volume", &format!("{:.1}", self.volume));
                         }
+                        modern_ui::volume_feedback(ui, volume.rect, self.volume, self.volume_changed_at,
+                            mute.hovered() || volume.hovered() || volume.dragged());
+                    } else {
+                        modern_ui::volume_feedback(ui, mute.rect, self.volume, self.volume_changed_at, mute.hovered());
                     }
                 });
                 if duration > 0. {

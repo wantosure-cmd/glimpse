@@ -30,6 +30,11 @@ for name in ('detail-compact-footer','portrait-compact-footer','video-footer-sca
     row=rows[name];assert row['strip'][3]<=42.5
     assert row['thumbnails'] and all(70.5<=r[2]<=71.7 and 39.5<=r[3]<=40.5 for r in row['thumbnails'])
     assert row['thumbnail_images'] and all(item['rect'][3]>=37.5 for item in row['thumbnail_images'])
+    # Compare painted covers, not hit rectangles. Selection must not move the click grid.
+    selected = [item['rect'] for item in row['thumbnail_images'] if item['id'] == row['detail_id']]
+    adjacent = [item['rect'] for item in row['thumbnail_images'] if item['id'] != row['detail_id']]
+    assert len(selected) == 1 and adjacent, name
+    assert selected[0][3] >= max(r[3] for r in adjacent) + 3.5, name
     assert row['transport'][3]<=20.5 and row['seek'][3]<=20.5
     assert row['transport'][1]+row['transport'][3]<=row['strip'][1]+0.1
     assert row['strip'][1]+row['strip'][3]<=row['screen'][1]+row['screen'][3]+0.5
@@ -73,7 +78,7 @@ for x in (int(vx/2),int((vx+vw+width)/2)):
     y=int(vy+vh*0.65);color=pixels[(y*width+x)*3:][:3];assert max(color)<=4,(x,y,list(color))
 assert before==identity()
 result={'checks_pass':True,'exe_sha256':hashlib.sha256(exe.read_bytes()).hexdigest(),'work':str(work),'raw':str(out),
-        'generated_media_unchanged':True,'source_files':len(before),'video_footer_points':64,'video_filmstrip_max_points':42,'video_thumbnail_points':[40*16/9,40],'transport_max_points':20,
+        'generated_media_unchanged':True,'source_files':len(before),'video_footer_points':64,'video_filmstrip_max_points':42,'video_thumbnail_points':[40*16/9,40], 'selected_cover_larger':True,'transport_max_points':20,
         'arrow_hit_points':[64,88],'corner_clicks_pass':True,'fullscreen_click_escape_f11_pass':True,
         'landscape_and_portrait_aspect_pass':True,'actual_portrait_black_pillars_pass':True,
         'sticky_counts_wide_narrow_ui_scale_200_pass':True,'scope':raw['scope']}

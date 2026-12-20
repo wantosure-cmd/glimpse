@@ -230,16 +230,13 @@ impl Browser {
                 self.volume_regions.push(volume_response.rect.union(mute.rect));
                 self.control_focused |= volume_response.has_focus();
                 self.control_regions.push(volume_response.rect);
-                volume_response
-                    .clone()
-                    .on_hover_text(media_browser::ui_format!(
-                        msg_f1c807b2b743,
-                        self.volume
-                    ));
                 if volume_response.double_clicked() { self.volume = 100.; }
                 if volume_response.changed() || volume_response.double_clicked() {
+                    self.volume_changed_at = Some(Instant::now());
                     let _ = p.set("volume", &format!("{:.1}", self.volume));
                 }
+                modern_ui::volume_feedback(ui, volume_response.rect, self.volume, self.volume_changed_at,
+                    mute.hovered() || volume_response.hovered() || volume_response.dragged());
                 {
                     let (rect, button) = ui.allocate_exact_size(egui::vec2(rate_width,20.),egui::Sense::click());
                     let rate = format!("{}×", self.playback_speed);
@@ -1038,6 +1035,7 @@ impl Browser {
             let start = ((viewport.left() - padding) / stride).floor().max(0.) as usize;
             let end =
                 (((viewport.right() - padding) / stride).ceil() as usize + 1).min(sequence.len());
+            let mut pending = Vec::new();
             for (index, id) in sequence.iter().enumerate().take(end).skip(start) {
                 let Some(record_index) = prepared.lookup.get(id) else {
                     continue;
@@ -1047,22 +1045,35 @@ impl Browser {
                     origin + egui::vec2(padding + index as f32 * stride + 4., if compact {1.} else {2.}),
                     egui::vec2(stride - 8., image_height),
                 );
+                // Keep the hit grid fixed while the current cover grows into the gutters.
+                let selected = *id == viewer.id;
                 let response = ui.allocate_rect(rect, egui::Sense::click());
                 self.detail_layout.thumbnails.push((*id, rect));
                 self.control_regions.push(rect);
                 self.control_focused |= response.has_focus();
-                ui.painter()
-                    .rect_filled(rect, modern_ui::CONTROL_RADIUS, modern_ui::SURFACE);
+                let rect = if selected {
+                    rect.expand2(egui::vec2(4., if compact { 1. } else { 2. }))
+                } else { rect.shrink(1.) };
+                ui.painter().rect_filled(rect, modern_ui::CONTROL_RADIUS,
+                    if selected { ui.visuals().selection.bg_fill } else { modern_ui::SURFACE });
                 let job = self.job(record, 256, 1);
                 let key = job.key();
-                if let Some(texture) = self.texture(&key) {
-                    let content = contain(rect.shrink(if compact {1.} else {3.}), texture.size_vec2());
+                // Reuse full-frame list textures with the same file fingerprint.
+                let texture = self.texture(&key).or_else(|| {
+                    let mut larger = job.clone();
+                    [512, 1024].into_iter().find_map(|bucket| {
+                        larger.bucket = bucket;
+                        self.texture(&larger.key())
+                    })
+                });
+                if let Some(texture) = texture {
+                    let content = contain(if compact || selected { rect } else { rect.shrink(3.) }, texture.size_vec2());
                     self.detail_layout.thumbnail_images.push((*id,content));
                     ui.painter().image(
                         texture.id(),
                         content,
                         Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
-                        Color32::WHITE,
+                        if selected || response.hovered() { Color32::WHITE } else { Color32::from_gray(176) },
                     );
                 } else if let Some(error) = self.failures.get(&key) {
                     ui.painter().text(
@@ -1074,7 +1085,7 @@ impl Browser {
                     );
                     response.clone().on_hover_text(error);
                 } else {
-                    jobs.push(job);
+                    pending.push((index.abs_diff(current), job));
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
@@ -1102,11 +1113,11 @@ impl Browser {
                         Color32::WHITE,
                     );
                 }
-                if *id == viewer.id {
+                if selected {
                     ui.painter().rect_stroke(
                         rect,
                         5.,
-                        egui::Stroke::new(2., self.workspace.appearance.accent()),
+                        egui::Stroke::new(2.5, self.workspace.appearance.accent()),
                         egui::StrokeKind::Inside,
                     );
                 }
@@ -1133,6 +1144,8 @@ impl Browser {
                     *next = Some(*id);
                 }
             }
+            pending.sort_by_key(|(distance, _)| *distance);
+            jobs.extend(pending.into_iter().map(|(_, job)| job));
         });
         // The entire strip, including gaps and scrollbar, is a control, never a backdrop.
         self.detail_layout.strip = Some(output.inner_rect);
@@ -1273,7 +1286,7 @@ impl Browser {
             if ui
                 .add(
                     modern_ui::MenuAction::new(media_browser::ui_text!(msg_3cf0d9e7fb39))
-                        .icon(icons::Glyph::Refresh),
+                        .icon(icons::Glyph::Refresh).key("Home"),
                 )
                 .clicked()
             {
@@ -1300,7 +1313,7 @@ impl Browser {
         if ui
             .add(
                 modern_ui::MenuAction::new(media_browser::ui_text!(msg_3e11925eb6cf))
-                    .icon(icons::Glyph::Copy),
+                    .icon(icons::Glyph::Link),
             )
             .clicked()
         {

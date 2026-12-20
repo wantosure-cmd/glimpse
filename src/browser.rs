@@ -308,6 +308,7 @@ pub struct Browser {
     gesture_state: gestures::GestureState,
     native_chrome: crate::platform::NativeWindowMetrics,
     volume_regions: Vec<Rect>,
+    volume_changed_at: Option<Instant>,
     daily_smoke: Option<daily_smoke::DailySmoke>,
     video_switch_smoke: Option<video_switch_smoke::VideoSwitchSmoke>,
     transport_smoke: Option<transport_smoke::TransportSmoke>,
@@ -677,6 +678,7 @@ impl Browser {
             gesture_state: Default::default(),
             native_chrome: crate::platform::NativeWindowMetrics::new(cc),
             volume_regions: Vec::new(),
+            volume_changed_at: None,
             rotation: None,
             rotation_ids: HashSet::new(),
             rotation_message: None,
@@ -1600,11 +1602,11 @@ impl Browser {
         }
         self.ctx
             .send_viewport_cmd(egui::ViewportCommand::Decorations(false));
-        self.video_prefetch.cancel();
         if self
             .ctx
             .input(|i| i.viewport().minimized == Some(true) || i.viewport().occluded == Some(true))
         {
+            self.video_prefetch.cancel();
             self.deferred_detail = Some(id);
             self.detail = Some(Viewer {
                 id,
@@ -1648,6 +1650,7 @@ impl Browser {
                 }
             }
             if record.file.kind == MediaKind::Video {
+                self.video_prefetch.cancel();
                 let result = self.activate_video(&record, true);
                 if let Err(error) = result {
                     self.status = error;
@@ -1749,9 +1752,10 @@ impl Browser {
             return;
         }
         if let Some(player) = self.player.clone() {
-            let loading = !player.lock().unwrap().has_presented_frame()
-                || self.resume_pending.is_some()
-                || self.restore_flight;
+            let (loading, age) = {
+                let p = player.lock().unwrap();
+                (!p.has_presented_frame() || self.resume_pending.is_some() || self.restore_flight, p.load_age())
+            };
             // Draw only this source's versioned poster below the GPU callback.
             // The callback replaces it as soon as an actual new-source frame
             // exists; file-loaded/empty redraws must not flash a black FBO.
@@ -1790,10 +1794,11 @@ impl Browser {
             });
             if loading {
                 let bounds=rect.intersect(ui.clip_rect());
-                if bounds.width()>100. && bounds.height()>60. {
-                    let badge=modern_ui::paint_notice(&ui.painter().with_clip_rect(bounds),bounds,bounds.center(),egui::Align2::CENTER_CENTER,media_browser::ui_text!(msg_13e5048c59b9),icons::Glyph::Refresh);
-                    let spinner=Rect::from_center_size(egui::pos2(badge.left()+22.,badge.center().y),egui::vec2(18.,18.));
-                    egui::Spinner::new().size(16.).color(modern_ui::PRIMARY).paint_at(ui,spinner);
+                // Avoid flashing an overlay during a fast switch. Keep the poster visible.
+                if age < Duration::from_millis(150) {
+                    ui.ctx().request_repaint_after(Duration::from_millis(150) - age);
+                } else {
+                    modern_ui::playback_loading(ui, bounds);
                 }
             }
             if let Some((id, text, since)) = &self.seek_notice
@@ -2827,7 +2832,7 @@ impl eframe::App for Browser {
         self.sidebar_button_rect = None;
         self.sidebar_pin_rect = None;
         egui::Panel::top("toolbar").frame(egui::Frame::new().fill(modern_ui::CHROME).inner_margin(egui::Margin::symmetric(6, 2))).show(ui, |ui| self.toolbar(ui));
-        egui::Panel::bottom("status").frame(egui::Frame::new().fill(modern_ui::CHROME).inner_margin(egui::Margin::symmetric(12, 4))).show(ui, |ui| self.bottom_status_bar(ui));
+        egui::Panel::bottom("status").frame(egui::Frame::new().fill(modern_ui::CHROME).inner_margin(egui::Margin::symmetric(12, 1))).show(ui, |ui| self.bottom_status_bar(ui));
         let sidebar_was_pinned = self.pinned;
         if sidebar_was_pinned {
             egui::Panel::left("directory")

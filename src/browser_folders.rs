@@ -481,9 +481,14 @@ impl Browser {
                                     ui.set_min_width(breadcrumb_width);
                                     egui::ScrollArea::horizontal()
                                         .id_salt("sticky-overflow")
+                                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                                        .auto_shrink([false, false])
+                                        .max_height(28.)
                                         .max_width(breadcrumb_width)
                                         .show(ui, |ui| {
+                                            ui.spacing_mut().interact_size.y = 28.;
                                             ui.horizontal(|ui| {
+                                                let left = ui.cursor().left();
                                                 ui.spacing_mut().item_spacing.x = 2.;
                                                 for (i, path) in chain.iter().enumerate() {
                                                     if i > 0 {
@@ -527,9 +532,7 @@ impl Browser {
                                                         self.folder_menu(ui, path)
                                                     });
                                                 }
-                                                let remaining = ui
-                                                    .available_width()
-                                                    .clamp(0., viewport.width());
+                                                let remaining = breadcrumb_width - (ui.cursor().left() - left);
                                                 if remaining > 0. {
                                                     let (_, blank) = ui.allocate_exact_size(
                                                         egui::vec2(remaining, 28.),

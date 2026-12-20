@@ -162,6 +162,8 @@ pub struct Player {
     last_seek: Cell<Option<std::time::Instant>>,
     frame_render_pending: bool,
     render_content_valid: bool,
+    // A confirmed frame can reach the FBO just before async dimensions/path.
+    first_frame_entry: Option<i64>,
     render_free: unsafe extern "C" fn(*mut c_void),
     destroy: unsafe extern "C" fn(*mut c_void),
     // Box gives the address passed to libmpv a stable lifetime.
@@ -212,6 +214,12 @@ unsafe extern "C" fn wake(ctx: *mut c_void) {
     unsafe {
         (*(ctx as *const egui::Context)).request_repaint();
     }
+}
+
+// Keep the decoder's automatic policy for large or unknown sources. On small
+// frames a large frame-thread pool adds startup latency without useful parallelism.
+fn small_video(size: Option<(u32, u32)>) -> bool {
+    size.is_some_and(|(w, h)| w > 0 && h > 0 && w.max(h) <= 1280 && w.min(h) <= 720)
 }
 
 impl Player {
@@ -313,6 +321,7 @@ impl Player {
                 repeat_render: std::env::var_os("GLIMPSE_REPEAT_VIDEO_RENDER").as_deref()
                     == Some(std::ffi::OsStr::new("1")),
                 render_content_valid: false,
+                first_frame_entry: None,
                 render_free,
                 destroy,
                 _proc: proc.map(Box::new),
@@ -329,6 +338,9 @@ impl Player {
             };
             for (key, val) in [
                 ("config", "no"),
+                // Glimpse only opens filesystem paths. Avoid URL resolver hooks on
+                // every local open and end-file event.
+                ("ytdl", "no"),
                 ("terminal", "no"),
                 ("input-default-bindings", "no"),
                 ("input-vo-keyboard", "no"),
@@ -451,6 +463,10 @@ impl Player {
         }
     }
     pub fn load(&mut self, path: &Path) -> Result<(), String> {
+        self.load_sized(path, None)
+    }
+    pub fn load_sized(&mut self, path: &Path, size: Option<(u32, u32)>) -> Result<(), String> {
+        self.first_frame_entry = None;
         self.load_requested = Some(std::time::Instant::now());
         self.first_ready_render_ms = None;
         self.subtitle_cookie
@@ -508,6 +524,8 @@ impl Player {
             // File-local: never leak this policy into the next MKV/FLV/local file.
             self.tagged_command(&["loadfile", &text, "replace", "-1",
                 "demuxer-lavf-o=fflags=+ignidx"], cookie)?;
+        } else if small_video(size) {
+            self.tagged_command(&["loadfile", &text, "replace", "-1", "vd-lavc-threads=2"], cookie)?;
         } else {
             self.tagged_command(&["loadfile", &text, "replace"], cookie)?;
         }
@@ -539,6 +557,7 @@ impl Player {
         self.expected_entry.set(None);
         self.render_content_valid = false;
         self.first_ready_render_ms = None;
+        self.first_frame_entry = None;
         self.frame_render_pending = false;
         self.source = None;
         self.loaded.set(false);
@@ -664,6 +683,9 @@ impl Player {
                         self.active_entry
                             .set((*(event.data as *const StartFile)).playlist_entry_id);
                     }
+                    // Subscribe as soon as the async load reply and START_FILE agree.
+                    // Waiting until FILE_LOADED costs an extra property round trip.
+                    self.observe_current_file();
                     *self.last_error.borrow_mut() = None;
                     let mut cache = self.properties.borrow_mut();
                     cache.remove("time-pos");
@@ -735,8 +757,7 @@ impl Player {
             .map(|(_, message)| message.clone())
     }
     fn observe_current_file(&self) {
-        if !self.loaded.get()
-            || self.expected_entry.get() != Some(self.active_entry.get())
+        if self.expected_entry.get() != Some(self.active_entry.get())
             || self.observed_cookie.get() == self.load_cookie.get()
         {
             return;
@@ -811,6 +832,9 @@ impl Player {
             std::mem::swap(&mut w, &mut h);
         }
         Some((w as f32, h as f32))
+    }
+    pub fn load_age(&self) -> std::time::Duration {
+        self.load_requested.map(|at| at.elapsed()).unwrap_or(std::time::Duration::MAX)
     }
     pub fn has_presented_frame(&self) -> bool {
         self.render_content_valid && self.first_ready_render_ms.is_some() && self.ready()
@@ -920,6 +944,7 @@ impl Player {
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, None);
             if self.dimensions != (width, height) {
+                self.first_frame_entry = None;
                 self.render_content_valid = false;
                 if let Some(f) = self.fbo.take() {
                     gl.delete_framebuffer(f);
@@ -1134,13 +1159,16 @@ impl Player {
                     timing.avsync_abs_max_seconds = timing.avsync_abs_max_seconds.max(avsync.abs());
                 }
             }
-            if should_render
-                && code >= 0
-                && self.first_ready_render_ms.is_none()
-                && self.ready()
-                && self.display_size().is_some()
-                && frame_info.flags & 1 != 0
-                && frame_info.flags & (2 | 4) == 0
+            if self.first_ready_render_ms.is_none() && should_render {
+                self.poll();
+                self.first_frame_entry = (code >= 0 && self.loaded.get()
+                    && self.expected_entry.get() == Some(self.active_entry.get())
+                    && frame_info.flags & 1 != 0 && frame_info.flags & (2 | 4) == 0)
+                    .then(|| self.active_entry.get());
+            }
+            if self.first_ready_render_ms.is_none() && self.render_content_valid
+                && self.first_frame_entry == Some(self.active_entry.get())
+                && self.ready() && self.display_size().is_some()
             {
                 self.first_ready_render_ms = self
                     .load_requested
@@ -1207,6 +1235,15 @@ impl Drop for Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn small_video_thread_policy_preserves_large_and_unknown_sources() {
+        assert!(small_video(Some((720, 1280))));
+        assert!(small_video(Some((640, 360))));
+        assert!(!small_video(None));
+        assert!(!small_video(Some((0, 720))));
+        assert!(!small_video(Some((1080, 1920))));
+        assert!(!small_video(Some((3840, 2160))));
+    }
     #[test]
     fn render_frame_abi_and_nanosecond_deadlines_match_pinned_contract() {
         assert_eq!(std::mem::size_of::<RenderFrameInfo>(), 16);

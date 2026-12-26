@@ -305,7 +305,7 @@ pub(super) fn labeled_button(
         color,
     );
     ui.painter().galley(
-        r.left_center() + egui::vec2(27., -text.size().y / 2.),
+        r.left_center() + egui::vec2(27., -modern_ui::ink_center(&text)),
         text,
         color,
     );

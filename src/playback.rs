@@ -352,6 +352,9 @@ impl Player {
                 ("audio-pitch-correction", "yes"),
                 ("idle", "yes"),
                 ("hwdec", "auto-safe"),
+                // One spare hardware surface for the single, non-interpolating
+                // renderer. Codec reference/reorder surfaces remain mandatory.
+                ("hwdec-extra-frames", "1"),
                 // The host owns UI pacing. Let mpv schedule frames at their
                 // audio-clock target instead of entering render 50ms early
                 // and blocking the shared UI/GL thread until that target.

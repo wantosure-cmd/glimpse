@@ -544,7 +544,7 @@ impl Browser {
                                                         MUTED
                                                     },
                                                 );
-                                                ui.painter().text(
+                                                super::modern_ui::row_text(ui.painter(),
                                                     r.left_center() + egui::vec2(31., 0.),
                                                     egui::Align2::LEFT_CENTER,
                                                     category.label(),
@@ -742,7 +742,7 @@ impl Browser {
                         ),
                         egui::StrokeKind::Inside,
                     );
-                    ui.painter().text(
+                    super::modern_ui::row_text(ui.painter(),
                         r.center(),
                         egui::Align2::CENTER_CENTER,
                         media_browser::ui_text!(msg_8b5210fa8b38),
@@ -991,7 +991,7 @@ impl Browser {
                                     }
                                     super::icons::paint(
                                         ui.painter(),
-                                        Rect::from_center_size(r.left_center() + egui::vec2(20., 0.5), Vec2::splat(20.)),
+                                        Rect::from_center_size(r.left_center() + egui::vec2(20., 0.), Vec2::splat(20.)),
                                         entry.icon,
                                         if selected {
                                             self.workspace.appearance.accent()
@@ -1010,17 +1010,17 @@ impl Browser {
                                         let badge = Rect::from_min_size(egui::pos2(right - galley.size().x - 12., r.center().y - 10.),
                                             egui::vec2(galley.size().x + 12., 20.));
                                         ui.painter().rect_filled(badge, 4., SURFACE);
-                                        ui.painter().galley(badge.center() - galley.size() * 0.5, galley, super::modern_ui::TEXT);
+                                        ui.painter().galley(badge.center() - egui::vec2(galley.size().x / 2., super::modern_ui::ink_center(&galley)), galley, super::modern_ui::TEXT);
                                         right = badge.left() - 12.;
                                     }
                                     if key.is_empty() || r.width() > 420. {
-                                        let group = ui.painter().text(egui::pos2(right, r.center().y), egui::Align2::RIGHT_CENTER,
+                                        let group = super::modern_ui::row_text(ui.painter(), egui::pos2(right, r.center().y), egui::Align2::RIGHT_CENTER,
                                             entry.group, egui::FontId::proportional(11.), MUTED);
                                         right = group.left() - 10.;
                                     }
                                     let text_area = Rect::from_min_max(r.min + egui::vec2(40.,0.), egui::pos2(right, r.bottom()));
-                                    let title = ui.painter().with_clip_rect(text_area.intersect(ui.clip_rect())).text(
-                                        text_area.left_center() - egui::vec2(0., 0.5), egui::Align2::LEFT_CENTER, entry.title,
+                                    let title = super::modern_ui::row_text(&ui.painter().with_clip_rect(text_area.intersect(ui.clip_rect())),
+                                        text_area.left_center(), egui::Align2::LEFT_CENTER, entry.title,
                                         egui::FontId::proportional(13.), super::modern_ui::TEXT);
                                     if title.width() > text_area.width() { response.clone().on_hover_text(entry.title); }
                                     if selected && (up || down) {

@@ -14,7 +14,7 @@ fn toolbar_action(ui:&mut egui::Ui, glyph:Option<icons::Glyph>, label:&str, comp
     let fill=if active{accent.gamma_multiply(0.18)}else if hover{RAISED}else{CANVAS};
     ui.painter().rect_filled(r,7.,fill);
     ui.painter().rect_stroke(r,7.,egui::Stroke::new(1.,if response.has_focus(){accent}else if active{accent.gamma_multiply(0.5)}else{BORDER.gamma_multiply(0.72)}),egui::StrokeKind::Inside);
-    let center=if compact{r.center()}else{r.left_center()+egui::vec2(15.,0.)};
+    let center=if compact{r.center()}else{r.left_center()+egui::vec2(16.5,0.)};
     if let Some(icon)=glyph{
         icons::paint_sized(ui.painter(),Rect::from_center_size(center,egui::Vec2::splat(15.)),icon,ink,15.);
     }else if compact{
@@ -23,7 +23,7 @@ fn toolbar_action(ui:&mut egui::Ui, glyph:Option<icons::Glyph>, label:&str, comp
         }}
     }
     if let Some(t)=text{
-        ui.painter().galley(r.right_center()-egui::vec2(t.size().x+9.,t.size().y/2.),t,ink);
+        ui.painter().galley(r.right_center()-egui::vec2(t.size().x+9.,ink_center(&t)),t,ink);
     }
     response.widget_info(||egui::WidgetInfo::selected(egui::Role::Button,ui.is_enabled(),active,label));
     response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label)
@@ -119,14 +119,14 @@ impl egui::Widget for MenuAction {
             egui::TextStyle::Body,
         );
         ui.painter().galley(
-            r.left_center() + egui::vec2(36., -text.size().y / 2.),
+            r.left_center() + egui::vec2(36., -ink_center(&text)),
             text,
             color,
         );
         ui.painter().galley(
             egui::pos2(
                 r.right() - 10. - key.size().x,
-                r.center().y - key.size().y / 2.,
+                r.center().y - ink_center(&key),
             ),
             key,
             MUTED,
@@ -314,7 +314,7 @@ impl Browser {
                 icons::paint_sized(ui.painter(), Rect::from_center_size(center, egui::Vec2::splat(14.)),glyph,color,14.);
             }
             if !only_icon {
-                ui.painter().with_clip_rect(r).galley(egui::pos2(left+gap,r.center().y-text.size().y*0.5), text,color);
+                ui.painter().with_clip_rect(r).galley(egui::pos2(left+gap,r.center().y-ink_center(&text)), text,color);
             }
             response.on_hover_text(label);
         }
@@ -342,16 +342,17 @@ impl Browser {
         ui.spacing_mut().slider_width = if tiny {44.} else if mini {64.} else {(available*0.16).clamp(78.,120.)};
         let sort_bg = ui.painter().add(egui::Shape::Noop);
         if let Some(smoke)=self.design_smoke.as_mut() {smoke.sort_options.clear();}
-        let sort_combo=egui::ComboBox::from_id_salt("sort")
-            .width(if tiny { 72. } else { 90. })
-            .selected_text(match self.settings.sort {
+        let sort_label = match self.settings.sort {
                 SortField::Folder => media_browser::ui_text!(folder_sort_label),
                 SortField::Name => media_browser::ui_text!(msg_a6e48adc26d6),
                 SortField::Modified => {
                     media_browser::ui_text!(msg_257bbcc44c83)
                 }
                 SortField::Size => media_browser::ui_text!(msg_b9bf6916437a),
-            })
+            };
+        let sort_combo=egui::ComboBox::from_id_salt("sort")
+            .width(if tiny { 72. } else { 90. })
+            .selected_text(aligned_atom(ui, sort_label, 12., TEXT))
             .show_ui(ui, |ui| {
                 let name=ui.selectable_value(
                     &mut self.settings.sort,
@@ -374,6 +375,7 @@ impl Browser {
                     smoke.sort_options=vec![(SortField::Name,name.rect),(SortField::Modified,modified.rect),(SortField::Size,size.rect),(SortField::Folder,folder.rect)];
                 }
             });
+        sort_combo.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), sort_label));
         let direction = if self.settings.sort == SortField::Folder {
             media_browser::ui_text!(folder_sort_fixed)
         } else if self.settings.descending {
@@ -402,7 +404,7 @@ impl Browser {
         }
         if !mini {
             toolbar_divider(ui);
-            ui.weak(media_browser::ui_text!(msg_a623478771b1));
+            aligned_label(ui, egui::Label::new(egui::RichText::new(media_browser::ui_text!(msg_a623478771b1)).size(12.).color(MUTED)));
         }
         let mut scale = media_browser::layout::preview_scale(self.target_width);
         let size = ui.add(super::modern_ui::QuietSlider(
@@ -455,7 +457,7 @@ impl Browser {
             let space=ui.available_width();
             if space>78. {
                 let text=if space>142. {count.clone()}else{self.selection.len().to_string()};
-                ui.label(egui::RichText::new(text).size(12.).color(self.workspace.appearance.accent()));
+                aligned_label(ui, egui::Label::new(egui::RichText::new(text).size(12.).color(self.workspace.appearance.accent())));
             }
             if icon_button(ui,Glyph::Rotate,media_browser::ui_text!(msg_9bd6e93b350e))
                 .on_hover_ui(|ui|{ui.label(count);if self.selection.len()>1 {ui.label(self.rotation_label(true,None));}})
@@ -515,12 +517,12 @@ impl Browser {
         }
         if content.width() > 0. {
             let x = (content.right() - line.size().x).min(content.left());
-            p.with_clip_rect(content).galley(egui::pos2(x, content.center().y-line.size().y*0.5), line, TEXT);
+            p.with_clip_rect(content).galley(egui::pos2(x, content.center().y-ink_center(&line)), line, TEXT);
         }
         if hint {
             let key = Rect::from_center_size(r.right_center()-egui::vec2(29.,0.), egui::vec2(44.,18.));
             p.rect_filled(key, 4., RAISED);
-            p.text(key.center(), egui::Align2::CENTER_CENTER, "Ctrl+L", egui::FontId::proportional(10.), MUTED);
+            centered_text(p, key.center(), "Ctrl+L", 10., MUTED);
         }
         if let Some(smoke) = &mut self.presentation_smoke { smoke.path = Some(r); }
         if response.on_hover_cursor(egui::CursorIcon::Text).on_hover_text(label).clicked() {
@@ -568,13 +570,14 @@ impl Browser {
                 let width = ui.available_width();
                 let split = width < 974. || (media_browser::ui_text::english() && width < 1080.);
                 ui.spacing_mut().item_spacing.x = if width < 620. { 3. } else { 6. };
+                ui.spacing_mut().interact_size.y = ICON_BUTTON_SIZE;
                 ui.horizontal(|ui| {
                     let (brand, response) =
                         ui.allocate_exact_size(egui::vec2(26., 26.), egui::Sense::hover());
                     media_browser::branding::paint(ui.painter(), brand);
                     response.on_hover_text(media_browser::branding::NAME);
                     if width > 520. {
-                    let brand = ui.add(
+                    let brand = aligned_label(ui,
                         egui::Label::new(
                             egui::RichText::new(media_browser::ui_text!(msg_76be2a32c205))
                                 .size(15.).strong(),

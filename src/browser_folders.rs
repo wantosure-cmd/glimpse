@@ -15,7 +15,7 @@ fn folder_totals(ui: &egui::Ui, r: Rect, values: [u64; 3]) {
         painter.rect_filled(chip, 6., Color32::from_black_alpha(48));
         icons::paint_sized(&painter, Rect::from_center_size(chip.left_center()+egui::vec2(12.,0.), egui::Vec2::splat(14.)),
             glyph, modern_ui::MUTED, 14.);
-        painter.galley(chip.left_center()+egui::vec2(23.,-value.size().y/2.),value,modern_ui::TEXT);
+        painter.galley(chip.left_center()+egui::vec2(23.,-modern_ui::ink_center(&value)),value,modern_ui::TEXT);
         x -= w + 4.;
     }
 }
@@ -185,7 +185,7 @@ impl Browser {
         let name_width = title.size().x + 6. + icon_width;
         let clip=name_rect.intersect(child.clip_rect());
         child.painter().with_clip_rect(clip).galley(
-            name_rect.left_center()+egui::vec2(3.+icon_width,-title.size().y/2.),title,modern_ui::TEXT);
+            name_rect.left_center()+egui::vec2(3.+icon_width,-modern_ui::ink_center(&title)),title,modern_ui::TEXT);
         let totals_rect = Rect::from_min_max(egui::pos2(title_rect.right()-stats_width, title_rect.top()), title_rect.max);
         folder_totals(&child, totals_rect, [header.counts.images, header.counts.videos, header.direct_folders]);
         let name_hit = Rect::from_min_size(
@@ -493,7 +493,7 @@ impl Browser {
                                                 for (i, path) in chain.iter().enumerate() {
                                                     if i > 0 {
                                                         ui.add_space(4.);
-                                                        ui.label("/");
+                                                        modern_ui::aligned_label(ui, egui::Label::new(egui::RichText::new("/").color(modern_ui::MUTED)));
                                                         ui.add_space(4.);
                                                     }
                                                     let name = path
@@ -515,10 +515,13 @@ impl Browser {
                                                         self.toggle_folder_collapse(path);
                                                     }
                                                     let active = i + 1 == chain.len();
-                                                    let response = ui.selectable_label(
-                                                        self.selected_folders.contains(path),
-                                                        egui::RichText::new(name.as_ref()).color(if active { modern_ui::TEXT } else { modern_ui::MUTED }),
-                                                    );
+                                                    let selected = self.selected_folders.contains(path);
+                                                    let color = if active { modern_ui::TEXT } else { modern_ui::MUTED };
+                                                    let label = modern_ui::aligned_atom(ui, &name, modern_ui::TYPE_BODY, color);
+                                                    let response = ui.selectable_label(selected, label);
+                                                    response.widget_info(|| egui::WidgetInfo::selected(
+                                                        egui::Role::Button, ui.is_enabled(), selected, name.as_ref(),
+                                                    ));
                                                     if response.clicked() {
                                                         self.locate_folder(path);
                                                     }

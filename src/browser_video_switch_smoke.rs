@@ -204,6 +204,7 @@ impl VideoSwitchSmoke {
                     "to":self.paths[self.target], "direction":if self.forward {"next"} else {"previous"},
                     "input_to_ready_render_ms":elapsed, "mpv_first_ready_render_ms":player.first_ready_render_ms,
                     "prefetched_bytes": self.warm_bytes, "loading_ticks":self.loading_ticks, "time_pos":player.number("time-pos"),
+                    "hwdec":player.text("hwdec-current"), "display_size":player.display_size(),
                     "video_codec":player.text("video-codec"), "audio_codec":player.text("audio-codec-name")})); }
                 let _ = player.set("pause", "yes"); drop(player);
                 self.current = self.target; self.at = Instant::now(); self.phase = 4;

@@ -22,6 +22,46 @@ pub(super) const STROKE: f32 = 1.;
 pub(super) const TYPE_SMALL: f32 = 11.;
 pub(super) const TYPE_BODY: f32 = 13.;
 
+// Keep widget geometry and hit testing independent of font fallback metrics.
+// Center visible ink, including at fractional DPI, without rounding the row twice.
+pub(super) fn ink_center(galley: &egui::Galley) -> f32 {
+    if galley.mesh_bounds.is_finite() {
+        galley.mesh_bounds.center().y
+    } else {
+        galley.size().y * 0.5
+    }
+}
+
+pub(super) fn aligned_label(ui: &mut egui::Ui, label: egui::Label) -> egui::Response {
+    let (mut pos, galley, response) = label.layout_in_ui(ui);
+    pos.y = response.rect.center().y - ink_center(&galley);
+    ui.painter().galley(pos, galley, ui.visuals().text_color());
+    response
+}
+
+pub(super) fn aligned_atom(ui: &egui::Ui, text: &str, size: f32, color: Color32) -> egui::Atom<'static> {
+    let line = ui.painter().layout_no_wrap(text.into(), egui::FontId::proportional(size), color);
+    egui::Atom::paint(line.size(), move |ui, args| {
+        let pos = egui::pos2(args.rect.left(), args.rect.center().y - ink_center(&line));
+        ui.painter().with_clip_rect(args.rect).galley(pos, line.clone(), args.fallback_text_color);
+    })
+}
+
+pub(super) fn centered_text(p: &egui::Painter, center: Pos2, text: &str, size: f32, color: Color32) {
+    row_text(p, center, egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size), color);
+}
+
+pub(super) fn row_text(
+    p: &egui::Painter, anchor: Pos2, align: egui::Align2, text: &str,
+    font: egui::FontId, color: Color32,
+) -> Rect {
+    let line = p.layout_no_wrap(text.into(), font, color);
+    let mut rect = align.anchor_size(anchor, line.size());
+    rect = rect.translate(egui::vec2(0., anchor.y - rect.top() - ink_center(&line)));
+    p.galley(rect.min, line, color);
+    rect
+}
+
 pub(super) fn popup_frame(style: &egui::Style) -> egui::Frame {
     egui::Frame::popup(style)
         .fill(RAISED)
@@ -90,13 +130,7 @@ impl egui::Widget for QuietSlider<'_> {
 }
 pub(super) fn loading(p: &egui::Painter, rect: Rect, label: &str) {
     // Static, quiet placeholder: no animation-driven repaint for hundreds of tiles.
-    p.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        egui::FontId::proportional(TYPE_SMALL),
-        MUTED,
-    );
+    centered_text(p, rect.center(), label, TYPE_SMALL, MUTED);
 }
 pub(super) fn transport_row<R>(
     ui: &mut egui::Ui,
@@ -181,7 +215,7 @@ pub(super) fn media_badge(ui: &egui::Ui, card: Rect, label: &str) {
         TEXT,
     );
     ui.painter().galley(
-        r.left_center() + egui::vec2(23., -text.size().y / 2.),
+        r.left_center() + egui::vec2(23., -ink_center(&text)),
         text,
         TEXT,
     );
@@ -198,7 +232,7 @@ pub(super) fn playback_loading(ui: &egui::Ui, bounds: Rect) {
     let badge = Rect::from_center_size(bounds.center(), size);
     painter.rect_filled(badge, 14., Color32::from_black_alpha(175));
     let center = if wide {
-        painter.galley(badge.left_center() + egui::vec2(32., -label.size().y * 0.5), label, TEXT);
+        painter.galley(badge.left_center() + egui::vec2(32., -ink_center(&label)), label, TEXT);
         badge.left_center() + egui::vec2(16., 0.)
     } else { badge.center() };
     egui::Spinner::new().size(14.).color(PRIMARY).paint_at(ui, Rect::from_center_size(center, Vec2::splat(16.)));
@@ -234,7 +268,7 @@ pub(super) fn volume_feedback(ui: &egui::Ui, anchor: Rect, volume: f32, changed:
     let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("volume-level")));
     painter.rect_filled(badge, 7., Color32::from_black_alpha(225));
     painter.rect_stroke(badge, 7., egui::Stroke::new(1., BORDER), egui::StrokeKind::Inside);
-    painter.text(center, egui::Align2::CENTER_CENTER, format!("{volume:.0}%"), egui::FontId::proportional(13.), Color32::WHITE);
+    centered_text(&painter, center, &format!("{volume:.0}%"), 13., Color32::WHITE);
 }
 
 /// Common 0-100% range owns 70% of the rail; gain boost owns the remaining 30%.

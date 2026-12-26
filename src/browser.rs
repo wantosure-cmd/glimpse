@@ -2318,11 +2318,11 @@ impl Browser {
                         .corner_radius(modern_ui::CARD_RADIUS)
                         .paint_at(ui, fit);
                 } else if let Some(error) = self.failures.get(&key).or(record.error.as_ref()) {
-                    ui.painter().text(
+                    modern_ui::centered_text(
+                        ui.painter(),
                         rect.center(),
-                        egui::Align2::CENTER_CENTER,
                         media_browser::ui_text!(msg_1fe9e120a450),
-                        egui::FontId::proportional(15.),
+                        15.,
                         modern_ui::DANGER,
                     );
                     response.clone().on_hover_text(error);

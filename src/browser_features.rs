@@ -1,6 +1,10 @@
 //! Local favorites, paint selection, compact telemetry and safe cleanup workflow.
 use super::*;
 use media_browser::{favorites::Favorites, telemetry::Telemetry, trash::TrashRequest};
+fn status_label(ui: &mut egui::Ui, text: egui::RichText) -> egui::Response {
+    modern_ui::aligned_label(ui, egui::Label::new(text).truncate())
+}
+
 pub(super) struct Cleanup {
     prepared: Arc<Prepared>,
     root: PathBuf,
@@ -333,31 +337,27 @@ impl Browser {
                             Color32::from_rgb(112, 200, 166)
                         } else { modern_ui::WARNING });
                     }
-                    ui.add(egui::Label::new(egui::RichText::new(status).small().weak()).truncate())
+                    status_label(ui, egui::RichText::new(status).small().weak())
                         .on_hover_text(&self.status);
                     if let Some(message) = &self.trash_message {
-                        ui.label(egui::RichText::new(message).color(modern_ui::PRIMARY));
+                        status_label(ui, egui::RichText::new(message).color(modern_ui::PRIMARY));
                     }
                     if let Some(notice) = &self.index_notice {
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(notice).color(modern_ui::WARNING))
-                                .truncate(),
-                        )
+                        status_label(ui, egui::RichText::new(notice).color(modern_ui::WARNING))
                         .on_hover_text(notice);
                     }
                     if let Some(warning) = &self.watch_warning {
-                        ui.colored_label(modern_ui::WARNING, warning);
+                        status_label(ui, egui::RichText::new(warning).color(modern_ui::WARNING));
                     }
                     if let Some(p) = &self.prepared {
                         modern_ui::toolbar_divider(ui);
-                        ui.add(egui::Label::new(egui::RichText::new(media_browser::ui_format!(
+                        status_label(ui, egui::RichText::new(media_browser::ui_format!(
                             msg_3cfb151cccd6, p.view.shown.images, p.view.shown.videos
-                        )).size(12.)).truncate());
+                        )).size(12.));
                     }
                     if !self.failures.is_empty() {
-                        ui.colored_label(
-                            modern_ui::DANGER,
-                            media_browser::ui_format!(msg_55e264f79959, self.failures.len()),
+                        status_label(ui,
+                            egui::RichText::new(media_browser::ui_format!(msg_55e264f79959, self.failures.len())).color(modern_ui::DANGER),
                         );
                     }
                     self.loading_issues_menu(ui);
@@ -394,7 +394,7 @@ impl Browser {
                     (icons::Glyph::Memory, mem.clone()),
                     (icons::Glyph::Cpu, cpu.clone()),
                 ] {
-                    ui.label(
+                    status_label(ui,
                         egui::RichText::new(text)
                             .size(modern_ui::TYPE_SMALL)
                             .color(modern_ui::MUTED),

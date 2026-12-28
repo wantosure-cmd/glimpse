@@ -90,6 +90,20 @@ impl MasonryLayout {
         gap: f32,
         previous: Option<&Self>,
     ) -> Self {
+        let lookup = snapshot.files.iter().enumerate().map(|(i, m)| (m.id, i)).collect();
+        Self::build_indexed(snapshot, view, width, target_width, collapsed, gap, previous, &lookup)
+    }
+
+    pub(crate) fn build_indexed(
+        snapshot: &LibrarySnapshot,
+        view: &MediaView,
+        width: f32,
+        target_width: f32,
+        collapsed: &HashSet<PathBuf>,
+        gap: f32,
+        previous: Option<&Self>,
+        lookup: &HashMap<MediaId, usize>,
+    ) -> Self {
         let scope = (snapshot.root.clone(), [width, target_width, gap]);
         let previous = previous.filter(|p| p.geometry_scope.as_ref() == Some(&scope));
         let margin = 6f32;
@@ -108,36 +122,20 @@ impl MasonryLayout {
             geometry_scope: Some(scope),
             ..Default::default()
         };
-        let dimensions: HashMap<_, _> = snapshot
-            .files
-            .iter()
-            .map(|m| {
-                (
-                    m.id,
-                    (
-                        previous
-                            .and_then(|p| p.video_geometry.get(&m.id))
-                            .filter(|(fingerprint, _)| {
-                                m.file.kind == MediaKind::Video
-                                    && *fingerprint == m.file.fingerprint
-                            })
-                            .map(|(_, size)| *size)
-                            .or_else(|| m.width.zip(m.height).filter(|(w, h)| *w > 0 && *h > 0))
-                            // A slow first video must not hide every following video.
-                            // Only video placeholders use a provisional 16:9 frame;
-                            // real pixels still wait for their own display dimensions.
-                            .or_else(|| (m.file.kind == MediaKind::Video).then_some((16, 9))),
-                        m.error.is_some(),
-                    ),
-                )
-            })
-            .collect();
-        let video_versions: HashMap<_, _> = snapshot
-            .files
-            .iter()
-            .filter(|m| m.file.kind == MediaKind::Video)
-            .map(|m| (m.id, &m.file.fingerprint))
-            .collect();
+        // Only touch records reached by the layout, including the bounded probe window.
+        let record = |id: &MediaId| lookup.get(id).map(|&slot| &snapshot.files[slot]);
+        let dimensions = |m: &MediaRecord| {
+            let video = m.file.kind == MediaKind::Video;
+            let stable = if video {
+                previous.and_then(|p| p.video_geometry.get(&m.id))
+                    .filter(|(fp, _)| *fp == m.file.fingerprint)
+                    .map(|(_, size)| *size)
+            } else {
+                None
+            };
+            stable.or_else(|| m.width.zip(m.height).filter(|(w, h)| *w > 0 && *h > 0))
+                .or_else(|| video.then_some((16, 9)))
+        };
         let mut y = margin;
         for group in &view.groups {
             if group
@@ -198,7 +196,9 @@ impl MasonryLayout {
                 }
                 let mut bottoms = vec![y; columns];
                 for (position, id) in section.items.iter().enumerate() {
-                    let (size, failed) = dimensions.get(id).copied().unwrap_or((None, false));
+                    let media = record(id);
+                    let size = media.and_then(dimensions);
+                    let failed = media.is_some_and(|m| m.error.is_some());
                     if size.is_none() && !failed {
                         let pending_y = bottoms.iter().copied().fold(y, f32::max);
                         result.sizing_rows.push(SizingRow {
@@ -212,9 +212,7 @@ impl MasonryLayout {
                             items: section.items[position..]
                                 .iter()
                                 .filter(|id| {
-                                    dimensions
-                                        .get(id)
-                                        .is_some_and(|(size, failed)| size.is_none() && !failed)
+                                    record(id).is_some_and(|m| m.error.is_none() && dimensions(m).is_none())
                                 })
                                 // A bounded candidate window lets later UI
                                 // frames skip acknowledged probes while the
@@ -231,10 +229,10 @@ impl MasonryLayout {
                         .min_by(|a, b| bottoms[*a].total_cmp(&bottoms[*b]).then_with(|| a.cmp(b)))
                         .unwrap();
                     let (w, h) = size.unwrap_or((1, 1));
-                    if let Some(fingerprint) = video_versions.get(id) {
+                    if let Some(video) = media.filter(|m| m.file.kind == MediaKind::Video) {
                         result
                             .video_geometry
-                            .insert(*id, ((*fingerprint).clone(), (w, h)));
+                            .insert(*id, (video.file.fingerprint.clone(), (w, h)));
                     }
                     let height = (card_width * h as f32 / w as f32).clamp(72., card_width * 2.5);
                     let rect = Rect {
@@ -309,6 +307,14 @@ impl MasonryLayout {
         }
         result
     }
+    // Each pending section ends before the next one starts, even with uneven columns.
+    pub fn sizing_in(&self, top: f32, bottom: f32) -> &[SizingRow] {
+        let rows = &self.sizing_rows;
+        let start = rows.partition_point(|r| r.rect.bottom() < top);
+        let rest = &rows[start..];
+        &rest[..rest.partition_point(|r| r.probe_top <= bottom)]
+    }
+
     pub fn visible_cards(&self, top: f32, bottom: f32) -> Vec<&Card> {
         let mut result = Vec::new();
         for column in &self.columns {
@@ -398,6 +404,29 @@ mod tests {
             elapsed_ms: 0,
         }
     }
+    #[test]
+    fn pending_ranges_cover_uneven_columns_and_exact_edges() {
+        let mut layout = MasonryLayout::default();
+        for i in 0..1000 {
+            let y = (i * 180) as f32;
+            layout.sizing_rows.push(SizingRow {
+                rect: Rect { y: y + 120., h: 34., ..Default::default() },
+                probe_top: y,
+                items: vec![i],
+            });
+        }
+        for top in [-1., 0., 154., 155., 180., 92000., 180000.] {
+            for height in [0., 26., 640.] {
+                let bottom = top + height;
+                let expected: Vec<_> = layout.sizing_rows.iter()
+                    .filter(|r| r.rect.bottom() >= top && r.probe_top <= bottom)
+                    .map(|r| r.items[0]).collect();
+                let actual: Vec<_> = layout.sizing_in(top, bottom).iter().map(|r| r.items[0]).collect();
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
     #[test]
     fn maximum_preview_is_single_column_even_on_8k_screen() {
         let snapshot = snapshot(5);

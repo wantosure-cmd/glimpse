@@ -10,7 +10,7 @@ use std::{
     ffi::{c_char, c_void, CStr, CString},
     path::Path,
     ptr,
-    sync::Arc,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
 };
 
 #[repr(C)]
@@ -128,6 +128,31 @@ enum Value {
 }
 type Render = unsafe extern "C" fn(*mut c_void, *mut Param) -> i32;
 
+// libmpv can invoke this callback reentrantly and from any thread. Only
+// signal the reader: no UI lock, allocation or further libmpv calls here.
+unsafe extern "C" fn signal_events(data: *mut c_void) {
+    unsafe { &*data.cast::<AtomicBool>() }.store(true, Ordering::Release);
+}
+
+fn same_source_path(path: &str, source: &Path) -> bool {
+    if path == source.as_os_str() {
+        return true;
+    }
+    let normalize = |s: &str| {
+        let s = if let Some(unc) = s.strip_prefix("\\\\?\\UNC\\") {
+            format!("\\\\{unc}")
+        } else {
+            s.strip_prefix("\\\\?\\").unwrap_or(s).to_owned()
+        };
+        if cfg!(windows) {
+            s.replace('/', "\\").to_lowercase()
+        } else {
+            s
+        }
+    };
+    normalize(path) == normalize(&source.to_string_lossy())
+}
+
 pub struct Player {
     _lib: Library,
     handle: *mut c_void,
@@ -135,8 +160,12 @@ pub struct Player {
     command: Command,
     wait: unsafe extern "C" fn(*mut c_void, f64) -> *const Event,
     properties: RefCell<HashMap<String, Value>>,
+    // The allocation outlives mpv_terminate_destroy, including during Drop.
+    events_pending: Arc<AtomicBool>,
+    matching_path: Cell<bool>,
     loaded: Cell<bool>,
     requested_pause: Cell<bool>,
+    initial_autoplay: Cell<bool>,
     active_entry: Cell<i64>,
     last_error: RefCell<Option<(i64, String)>>,
     load_cookie: Cell<u64>,
@@ -175,6 +204,8 @@ pub struct Player {
     pub source: Option<std::path::PathBuf>,
     load_requested: Option<std::time::Instant>,
     pub first_ready_render_ms: Option<f64>,
+    pub file_loaded_ms: Cell<Option<f64>>,
+    pub playback_restart_ms: Cell<Option<f64>>,
     // Opt-in bounded diagnostics; no per-frame allocation or file I/O.
     render_timing: Option<RenderTiming>,
 }
@@ -240,6 +271,10 @@ impl Player {
                 "mpv_wait_event",
                 unsafe extern "C" fn(*mut c_void, f64) -> *const Event
             );
+            let set_event_signal = sym!(
+                "mpv_set_wakeup_callback",
+                unsafe extern "C" fn(*mut c_void, Option<unsafe extern "C" fn(*mut c_void)>, *mut c_void)
+            );
             let observe = sym!(
                 "mpv_observe_property",
                 unsafe extern "C" fn(*mut c_void, u64, *const c_char, i32) -> i32
@@ -287,8 +322,11 @@ impl Player {
                 command,
                 wait,
                 properties: RefCell::new(HashMap::new()),
+                events_pending: Arc::new(AtomicBool::new(true)),
+                matching_path: Cell::new(false),
                 loaded: Cell::new(false),
                 requested_pause: Cell::new(false),
+                initial_autoplay: Cell::new(false),
                 active_entry: Cell::new(-1),
                 last_error: RefCell::new(None),
                 load_cookie: Cell::new(0),
@@ -332,6 +370,8 @@ impl Player {
                 source: None,
                 load_requested: None,
                 first_ready_render_ms: None,
+                file_loaded_ms: Cell::new(None),
+                playback_restart_ms: Cell::new(None),
                 render_timing: (std::env::var_os("GLIMPSE_RENDER_TIMING").as_deref()
                     == Some(std::ffi::OsStr::new("1")))
                 .then(RenderTiming::default),
@@ -352,9 +392,9 @@ impl Player {
                 ("audio-pitch-correction", "yes"),
                 ("idle", "yes"),
                 ("hwdec", "auto-safe"),
-                // One spare hardware surface for the single, non-interpolating
-                // renderer. Codec reference/reorder surfaces remain mandatory.
-                ("hwdec-extra-frames", "1"),
+                // The host retains a rendered FBO, not a queue of decoder surfaces.
+                // Let the decoder keep mandatory reference and reorder frames.
+                ("hwdec-extra-frames", "0"),
                 // The host owns UI pacing. Let mpv schedule frames at their
                 // audio-clock target instead of entering render 50ms early
                 // and blocking the shared UI/GL thread until that target.
@@ -381,6 +421,8 @@ impl Player {
             if code < 0 {
                 return Err(media_browser::ui_format!(msg_665e30cdc42e, code = code));
             }
+            set_event_signal(handle, Some(signal_events),
+                Arc::as_ptr(&p.events_pending).cast_mut().cast());
             for name in ["volume", "speed", "audio-delay", "sub-delay"] {
                 let key = CString::new(name).unwrap();
                 observe(handle, 0, key.as_ptr(), 5);
@@ -470,6 +512,9 @@ impl Player {
     }
     pub fn load_sized(&mut self, path: &Path, size: Option<(u32, u32)>) -> Result<(), String> {
         self.first_frame_entry = None;
+        self.initial_autoplay.set(false);
+        self.file_loaded_ms.set(None);
+        self.playback_restart_ms.set(None);
         self.load_requested = Some(std::time::Instant::now());
         self.first_ready_render_ms = None;
         self.subtitle_cookie
@@ -534,10 +579,12 @@ impl Player {
         }
         self.render_content_valid = false;
         self.frame_render_pending = false;
+        self.matching_path.set(false);
         self.source = Some(path);
         Ok(())
     }
     pub fn unload(&mut self) -> Result<(), String> {
+        self.initial_autoplay.set(false);
         self.subtitle_cookie
             .set(self.subtitle_cookie.get().wrapping_add(1));
         self.subtitle_result.borrow_mut().take();
@@ -562,6 +609,7 @@ impl Player {
         self.first_ready_render_ms = None;
         self.first_frame_entry = None;
         self.frame_render_pending = false;
+        self.matching_path.set(false);
         self.source = None;
         self.loaded.set(false);
         self.active_entry.set(-1);
@@ -607,13 +655,19 @@ impl Player {
             && self.unload_path_clear.get())
     }
     fn poll(&self) {
+        // One UI paint reads many properties. Drain a notification once, before
+        // serving cached reads. Signals during a drain remain set for the next read.
+        if !self.events_pending.load(Ordering::Acquire) {
+            return;
+        }
+        self.events_pending.store(false, Ordering::Release);
         // Only nonblocking event retrieval and asynchronous commands run on the GL thread.
         // Synchronous mpv_get_property/mpv_command are forbidden by render.h threading rules.
         unsafe {
             for _ in 0..512 {
                 let event = &*(self.wait)(self.handle, 0.);
                 if event.id == 0 {
-                    break;
+                    return;
                 }
                 if event.userdata & (1u64 << 62) != 0 && event.userdata & (1u64 << 63) == 0 {
                     if event.id == 5 && event.userdata == self.subtitle_cookie.get() {
@@ -693,7 +747,14 @@ impl Player {
                     let mut cache = self.properties.borrow_mut();
                     cache.remove("time-pos");
                     cache.remove("duration");
+                } else if event.id == 21 && self.loaded.get() && self.playback_restart_ms.get().is_none() {
+                    if self.expected_entry.get() == Some(self.active_entry.get()) {
+                        self.playback_restart_ms.set(self.load_requested.map(|t| t.elapsed().as_secs_f64() * 1000.));
+                    }
                 } else if event.id == 8 {
+                    if self.expected_entry.get() == Some(self.active_entry.get()) {
+                        self.file_loaded_ms.set(self.load_requested.map(|t| t.elapsed().as_secs_f64() * 1000.));
+                    }
                     self.loaded.set(true);
                     self.observe_current_file();
                 } else if event.id == 7 && !event.data.is_null() {
@@ -721,6 +782,9 @@ impl Player {
                     }
                     let key = CStr::from_ptr(prop.name).to_string_lossy().into_owned();
                     let mut cache = self.properties.borrow_mut();
+                    if key == "path" {
+                        self.matching_path.set(false);
+                    }
                     if prop.data.is_null() {
                         cache.remove(&key);
                         continue;
@@ -732,12 +796,12 @@ impl Player {
                         1 => {
                             let value = *(prop.data as *const *const c_char);
                             if !value.is_null() {
-                                cache.insert(
-                                    key,
-                                    Value::Text(
-                                        CStr::from_ptr(value).to_string_lossy().into_owned(),
-                                    ),
-                                );
+                                let text = CStr::from_ptr(value).to_string_lossy();
+                                if key == "path" {
+                                    self.matching_path.set(self.source.as_ref()
+                                        .is_some_and(|source| same_source_path(&text, source)));
+                                }
+                                cache.insert(key, Value::Text(text.into_owned()));
                             }
                         }
                         _ => {}
@@ -750,6 +814,8 @@ impl Player {
                 }
             }
         }
+        // Reached the per-call limit without observing MPV_EVENT_NONE.
+        self.events_pending.store(true, Ordering::Release);
     }
     pub fn error(&self) -> Option<String> {
         self.poll();
@@ -847,24 +913,7 @@ impl Player {
         if !self.loaded.get() || self.expected_entry.get() != Some(self.active_entry.get()) {
             return false;
         }
-        let Some(path) = self.text("path") else {
-            return false;
-        };
-        self.source.as_ref().is_some_and(|source| {
-            let normalize = |s: &str| {
-                let s = if let Some(unc) = s.strip_prefix("\\\\?\\UNC\\") {
-                    format!("\\\\{unc}")
-                } else {
-                    s.strip_prefix("\\\\?\\").unwrap_or(s).to_owned()
-                };
-                if cfg!(windows) {
-                    s.replace('/', "\\").to_lowercase()
-                } else {
-                    s
-                }
-            };
-            normalize(&path) == normalize(&source.to_string_lossy())
-        })
+        self.matching_path.get()
     }
     pub fn text(&self, name: &str) -> Option<String> {
         self.poll();
@@ -876,7 +925,31 @@ impl Player {
     pub fn seek(&self, time: f64) -> Result<(), String> {
         self.cmd(&["seek", &format!("{time:.3}"), "absolute+exact"])
     }
+    // Only for the first activation of a new renderer. The initial GPU pipeline
+    // setup can take several frame periods. Let mpv decode the first frame while
+    // paused, then start the clock after its blit. Explicit commands take priority.
+    pub fn arm_initial_autoplay(&self) {
+        self.requested_pause.set(false);
+        self.initial_autoplay.set(true);
+    }
+
+    pub fn check_initial_autoplay(&self, ctx: &egui::Context) -> Result<(), String> {
+        if self.initial_autoplay.get() {
+            // Bounded fallback for audio-only files or absent video callbacks.
+            let limit = std::time::Duration::from_secs(2);
+            let age = self.load_age();
+            if age >= limit {
+                return self.set("pause", "no");
+            }
+            ctx.request_repaint_after(limit - age);
+        }
+        Ok(())
+    }
+
     pub fn toggle_pause(&self) -> Result<(), String> {
+        if self.initial_autoplay.get() {
+            return self.set("pause", "yes");
+        }
         if self.text("eof-reached").as_deref() == Some("yes") {
             self.seek(0.)?;
             self.set("pause", "no")
@@ -892,6 +965,7 @@ impl Player {
     pub fn set(&self, key: &str, value: &str) -> Result<(), String> {
         self.cmd(&["set", key, value])?;
         if key == "pause" {
+            self.initial_autoplay.set(false);
             self.requested_pause.set(matches!(value, "yes" | "true"));
         }
         Ok(())
@@ -1183,7 +1257,8 @@ impl Player {
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, target);
             // While the first frame is deferred, leave the UI's existing poster
             // visible rather than blitting an uninitialized or previous-source FBO.
-            if self.has_presented_frame() {
+            let presented = self.has_presented_frame();
+            if presented {
                 gl.blit_framebuffer(
                     0,
                     0,
@@ -1198,6 +1273,9 @@ impl Player {
                 );
             }
             gl.bind_framebuffer(glow::FRAMEBUFFER, target);
+            if presented && code >= 0 && self.initial_autoplay.get() {
+                self.set("pause", "no")?;
+            }
             if let (Some(timing), Some(at)) = (&mut self.render_timing, paint_began) {
                 timing.paint_max_ms = timing.paint_max_ms.max(at.elapsed().as_secs_f64() * 1000.);
             }
@@ -1238,6 +1316,57 @@ impl Drop for Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn path_observation_accepts_native_spelling_but_not_a_different_file() {
+        let source = Path::new(r"\\?\C:\相册\video.mp4");
+        assert!(same_source_path(r"C:\相册\video.mp4", source));
+        assert!(!same_source_path(r"C:\相册\old.mp4", source));
+        #[cfg(windows)]
+        assert!(same_source_path(r"//host/share/Video.mp4",
+            Path::new(r"\\?\UNC\HOST\share\video.mp4")));
+    }
+
+    #[test]
+    fn native_event_signal_handles_repeated_reads_and_file_changes() {
+        let mut player = Player::new(None, None).unwrap();
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("test-media");
+        for name in ["test-h264-aac.mp4", "test-h264-aac.mov", "test-h264-aac.mp4"] {
+            player.set("pause", "yes").unwrap();
+            player.load(&root.join(name)).unwrap();
+            assert!(!player.matching_path.get());
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while !player.ready() || player.display_size().is_none() {
+                assert!(std::time::Instant::now() < limit, "{:?}", player.error());
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            for _ in 0..100 {
+                assert!(player.ready());
+                assert!(player.display_size().is_some());
+            }
+            assert!(same_source_path(&player.text("path").unwrap(), &root.join(name)));
+        }
+        player.unload().unwrap();
+        assert!(!player.ready());
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !player.release_complete().unwrap() {
+            assert!(std::time::Instant::now() < limit);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn explicit_pause_and_unload_cancel_initial_autoplay() {
+        let mut player = Player::new(None, None).unwrap();
+        player.set("pause", "yes").unwrap();
+        player.arm_initial_autoplay();
+        assert!(!player.paused_intent());
+        player.toggle_pause().unwrap();
+        assert!(!player.initial_autoplay.get() && player.paused_intent());
+        player.arm_initial_autoplay();
+        player.unload().unwrap();
+        assert!(!player.initial_autoplay.get());
+    }
+
     #[test]
     fn small_video_thread_policy_preserves_large_and_unknown_sources() {
         assert!(small_video(Some((720, 1280))));

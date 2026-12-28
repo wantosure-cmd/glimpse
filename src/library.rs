@@ -208,7 +208,56 @@ fn queue_error(pending: &mut VecDeque<LibraryEvent>, generation: u64, message: S
         message,
     });
 }
+// The repository is owned by this worker. Reuse a live published snapshot only
+// for successful metadata-only commits between two structural publications.
+#[derive(Default)]
+struct MetadataDelta {
+    base: std::sync::Weak<LibrarySnapshot>,
+    rows: std::collections::HashMap<MediaId, MetadataWrite>,
+}
+
+impl MetadataDelta {
+    fn reset(&mut self) {
+        self.base = Default::default();
+        self.rows.clear();
+    }
+
+    fn record(&mut self, row: MetadataWrite) {
+        if self.base.strong_count() == 0 {
+            return;
+        }
+        if self.rows.len() >= 1024 {
+            self.reset();
+            return;
+        }
+        self.rows.insert(row.id, row);
+    }
+
+    fn snapshot(&self, root: &Path, generation: u64) -> Option<Arc<LibrarySnapshot>> {
+        let base = self.base.upgrade()?;
+        if base.generation != generation || base.root != root || self.rows.is_empty() {
+            return None;
+        }
+        let mut view = (*base).clone();
+        let mut applied = 0;
+        for file in &mut view.files {
+            if let Some(update) = self.rows.get(&file.id) {
+                if file.file.fingerprint != update.fingerprint {
+                    return None;
+                }
+                file.width = update.width;
+                file.height = update.height;
+                file.duration_ms = update.duration_ms;
+                file.error.clone_from(&update.error);
+                applied += 1;
+            }
+        }
+        (applied == self.rows.len()).then(|| Arc::new(view))
+    }
+}
+
 fn queue_snapshots(
+    delta: &mut MetadataDelta,
     repository: &Repository,
     view_root: &Path,
     warning: Option<&str>,
@@ -230,6 +279,8 @@ fn queue_snapshots(
         let view =
             if let Some(tree) = tree.filter(|tree| tree.root == view_root && warning.is_none()) {
                 tree
+            } else if let Some(view) = (!needs_tree).then(|| delta.snapshot(view_root, generation)).flatten() {
+                view
             } else {
                 let mut view = repository
                     .snapshot_for(view_root)
@@ -239,6 +290,8 @@ fn queue_snapshots(
                 }
                 Arc::new(view)
             };
+        delta.rows.clear();
+        delta.base = Arc::downgrade(&view);
         next.push_back(LibraryEvent::Snapshot(view));
         Ok(next)
     })();
@@ -260,7 +313,10 @@ fn queue_snapshots(
             }
             *pending = next;
         }
-        Err(message) => queue_error(pending, generation, message),
+        Err(message) => {
+            delta.reset();
+            queue_error(pending, generation, message);
+        }
     }
 }
 fn resolve_roots(
@@ -349,6 +405,7 @@ fn work(
     let mut active_generation = 0;
     let mut dirty = false;
     let mut tree_dirty = false;
+    let mut delta = MetadataDelta::default();
     let mut view_root = None;
     let mut view_warning = None;
     let mut last_publish = Instant::now();
@@ -376,6 +433,7 @@ fn work(
                     scan = None;
                     dirty = false;
                     tree_dirty = false;
+                    delta.reset();
                     active_generation = generation;
                     awaiting_first_metadata = true;
                     first_metadata_ready = false;
@@ -399,6 +457,7 @@ fn work(
                             view_root = Some(view);
                             view_warning = warning;
                             queue_snapshots(
+                                &mut delta,
                                 &repository,
                                 view_root.as_deref().unwrap(),
                                 view_warning.as_deref(),
@@ -511,11 +570,17 @@ fn work(
                                         first_metadata_ready = true;
                                         awaiting_first_metadata = false;
                                     }
+                                    for (row, updated) in updates.into_iter().zip(changed) {
+                                        if updated {
+                                            delta.record(row);
+                                        }
+                                    }
                                 }
                                 Err(error)
                                     if active_generation == current.load(Ordering::Acquire) =>
                                 {
                                     queue_error(&mut pending, active_generation, error.to_string());
+                                    delta.reset();
                                     // A failed transaction has rolled back. Preserve the
                                     // original per-row error behavior so one bad row
                                     // cannot discard unrelated usable metadata.
@@ -563,6 +628,7 @@ fn work(
                         {
                             metadata_stats[0].fetch_add(1, Ordering::Relaxed);
                             metadata_stats[1].fetch_add(1, Ordering::Relaxed);
+                            delta.reset();
                             match repository.write_metadata(
                                 id,
                                 &fingerprint,
@@ -607,6 +673,7 @@ fn work(
                     Ok(event) => {
                         consumed = true;
                         finished |= matches!(event, ScanEvent::Finished { .. });
+                        delta.reset();
                         match repository.apply(event) {
                             Ok(applied) => {
                                 dirty |= applied;
@@ -636,6 +703,7 @@ fn work(
         {
             if let Some(view) = &view_root {
                 queue_snapshots(
+                    &mut delta,
                     &repository,
                     view,
                     view_warning.as_deref(),
@@ -838,6 +906,27 @@ mod tests {
         let generation = service.open(&root);
         let (v, _) = settled_pair(&service, generation);
         let record = &v.files[0];
+        let mut delta = MetadataDelta { base: Arc::downgrade(&v), ..Default::default() };
+        let update = |width| MetadataWrite {
+            id: record.id,
+            fingerprint: record.file.fingerprint.clone(),
+            width: Some(width),
+            height: Some(3),
+            duration_ms: None,
+            error: None,
+        };
+        delta.record(update(5));
+        delta.record(update(4));
+        assert_eq!(delta.snapshot(&v.root, generation).unwrap().files[0].width, Some(4));
+        assert_eq!(record.width, None);
+        assert!(delta.snapshot(&v.root, generation + 1).is_none());
+        assert!(delta.snapshot(&v.root.join("other"), generation).is_none());
+        let mut stale = update(6);
+        stale.fingerprint.bytes += 1;
+        delta.record(stale);
+        assert!(delta.snapshot(&v.root, generation).is_none());
+        delta.reset();
+        assert!(delta.snapshot(&v.root, generation).is_none());
         service.update_metadata(
             generation,
             record.id,

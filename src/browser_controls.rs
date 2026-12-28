@@ -119,7 +119,8 @@ impl Browser {
         if self.player_media != Some(record.id) {
             self.remember_position();
         }
-        if self.player.is_none() {
+        let new_renderer = self.player.is_none();
+        if new_renderer {
             self.player = Some(Arc::new(Mutex::new(Player::new(
                 Some(self.proc.clone()),
                 Some(self.ctx.clone()),
@@ -167,7 +168,11 @@ impl Browser {
             let paused = detail
                 && self.presentation.mode != presentation_ui::Mode::Manual
                 && !self.presentation.playing;
-            p.set("pause", if paused { "yes" } else { "no" })?;
+            if new_renderer && !paused {
+                p.arm_initial_autoplay();
+            } else {
+                p.set("pause", if paused { "yes" } else { "no" })?;
+            }
         }
         self.preview_active = if detail { None } else { Some(record.id) };
         self.preview_idle = None;
@@ -266,7 +271,7 @@ impl Browser {
         let p = player.lock().unwrap();
         let ready = p.ready();
         let load_error =
-            p.error().or_else(|| {
+            p.error().or_else(|| p.check_initial_autoplay(ctx).err()).or_else(|| {
                 (!ready
                     && self.load_started.is_some_and(|since| {
                         since.elapsed()

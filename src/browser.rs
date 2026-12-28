@@ -1,4 +1,6 @@
 //! Native browser UI. Expensive enumeration, decode, sort, and layout live in workers.
+#[path = "browser_tree_rows.rs"]
+mod tree_rows;
 #[path = "browser_animation_smoke.rs"]
 mod animation_smoke;
 #[path = "browser_components.rs"]
@@ -110,6 +112,43 @@ mod icons;
 mod workspace_ui;
 
 type Proc = Arc<dyn Fn(&std::ffi::CStr) -> *const std::ffi::c_void + Send + Sync>;
+struct ThumbnailKey {
+    path: PathBuf,
+    version: Fingerprint,
+    kind: MediaKind,
+    bucket: u32,
+    key: String,
+}
+
+impl ThumbnailKey {
+    // Full-frame list and filmstrip requests share the same bounded map.
+    // Never use this shortcut for a cropped region or an idle request key.
+    fn resolve(cache: &mut HashMap<(MediaId, u32), Self>, record: &MediaRecord, bucket: u32) -> String {
+        let id = (record.id, bucket);
+        if let Some(entry) = cache.get(&id).filter(|e| e.matches(record, bucket)) {
+            return entry.key.clone();
+        }
+        let key = ThumbJob::file_key(&record.file, bucket, None);
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(id, Self {
+            path: record.file.path.clone(),
+            version: record.file.fingerprint.clone(),
+            kind: record.file.kind,
+            bucket,
+            key: key.clone(),
+        });
+        key
+    }
+
+    fn matches(&self, record: &MediaRecord, bucket: u32) -> bool {
+        self.bucket == bucket && self.kind == record.file.kind
+            && self.version == record.file.fingerprint
+            && self.path.as_os_str() == record.file.path.as_os_str()
+    }
+}
+
 struct TextureEntry {
     texture: egui::TextureHandle,
     bytes: usize,
@@ -165,14 +204,13 @@ fn viewport_geometry_requests(
     let visible = |row: &&media_browser::layout::SizingRow| {
         row.rect.bottom() >= top && probe_top(row) <= bottom
     };
-    let near = layout.sizing_rows.iter().filter(|row| {
+    let rows = layout.sizing_in(top - (bottom - top), bottom + (bottom - top));
+    let near = rows.iter().filter(|row| {
         !visible(row)
             && row.rect.bottom() >= top - (bottom - top)
             && probe_top(row) <= bottom + (bottom - top)
     });
-    layout
-        .sizing_rows
-        .iter()
+    rows.iter()
         .filter(visible)
         .map(|row| (row, 2))
         .chain(near.map(|row| (row, 4)))
@@ -191,12 +229,23 @@ fn trim_inactive_list_textures(
     trim_inactive_list_textures_with_policy(textures, bytes, frame, false)
 }
 
+// Reserve space for soft previews and uploads already in flight. Never let a
+// full viewport of offscreen requests cycle through the 16 MiB inactive pool.
+fn prefetch_slots(bucket: u32, visible_bytes: usize) -> usize {
+    let spare = (128usize * 1024 * 1024).saturating_sub(visible_bytes);
+    let budget = spare.min(16 * 1024 * 1024).saturating_sub(1024 * 1024);
+    budget / (4 * (bucket as usize).pow(2) + 4 * 64 * 64)
+}
+
 fn trim_inactive_list_textures_with_policy(
     textures: &mut HashMap<String, TextureEntry>,
-    mut bytes: usize,
+    bytes: usize,
     frame: u64,
     compact_retention: bool,
 ) -> usize {
+    if bytes <= 32 * 1024 * 1024 {
+        return bytes;
+    }
     // Keep current/previous-frame handles, including newly uploaded prefetch.
     // A complete UI frame also lets the request deduplicator observe cache hits
     // before an inactive entry can be retired and requested again.
@@ -215,18 +264,48 @@ fn trim_inactive_list_textures_with_policy(
             .saturating_mul(2)
             .clamp(32 * 1024 * 1024, 256 * 1024 * 1024)
     };
-    while bytes > list_budget {
-        let Some(key) = textures
-            .iter()
-            .filter(|(_, entry)| entry.last_frame < recent_frame)
+    if hot_bytes == bytes {
+        return bytes;
+    }
+    trim_textures_to_budget(textures, bytes, list_budget, |entry| entry.last_frame < recent_frame)
+}
+
+// Small overages normally evict just one handle. For bursts preserve the
+// original iteration order among equally old entries by sorting stably.
+fn trim_textures_to_budget(
+    textures: &mut HashMap<String, TextureEntry>,
+    mut bytes: usize,
+    budget: usize,
+    eligible: impl Fn(&TextureEntry) -> bool,
+) -> usize {
+    if bytes <= budget {
+        return bytes;
+    }
+    for _ in 0..3 {
+        let Some((key, entry)) = textures.iter()
+            .filter(|(_, entry)| eligible(entry))
             .min_by_key(|(_, entry)| entry.last_frame)
-            .map(|(key, _)| key.clone())
-        else {
-            break;
-        };
-        if let Some(entry) = textures.remove(&key) {
-            bytes = bytes.saturating_sub(entry.bytes);
+        else { return bytes; };
+        bytes = bytes.saturating_sub(entry.bytes);
+        textures.remove(&key.clone());
+        if bytes <= budget {
+            return bytes;
         }
+    }
+    let mut candidates: Vec<_> = textures.iter()
+        .filter(|(_, entry)| eligible(entry))
+        .collect();
+    candidates.sort_by_key(|(_, entry)| entry.last_frame);
+    let mut victims = Vec::new();
+    for (key, entry) in candidates {
+        bytes = bytes.saturating_sub(entry.bytes);
+        victims.push(key.clone());
+        if bytes <= budget {
+            break;
+        }
+    }
+    for key in victims {
+        textures.remove(&key);
     }
     bytes
 }
@@ -443,6 +522,7 @@ pub struct Browser {
     snapshot: Option<Arc<LibrarySnapshot>>,
     prepared: Option<Arc<Prepared>>,
     sidebar: Option<Arc<LibrarySnapshot>>,
+    tree_rows: Option<tree_rows::Filtered>,
     tree_collapsed: HashSet<PathBuf>,
     generation: u64,
     revision: u64,
@@ -462,6 +542,7 @@ pub struct Browser {
     path_editing: bool,
     focus_path: bool,
     detail_open_frame: u64,
+    detail_backward: bool,
     selection_anchor: Option<MediaId>,
     preview_controls_rect: Option<Rect>,
     preview_seek_rect: Option<Rect>,
@@ -472,6 +553,8 @@ pub struct Browser {
     viewport_height: f32,
     scroll_override: Option<f32>,
     pending_anchor: Option<ScrollAnchor>,
+    list_still_since: Instant,
+    thumbnail_keys: HashMap<(MediaId, u32), ThumbnailKey>,
     textures: HashMap<String, TextureEntry>,
     texture_bytes: usize,
     frame: u64,
@@ -530,7 +613,8 @@ impl StartupLibrary {
     pub(crate) fn should_overlap(args: &[String], cache: &Path) -> bool {
         args.iter().any(|s| s == "--startup-overlap-library")
             || (!args.iter().any(|s| s == "--startup-serial-library")
-                && cache.join("index.sqlite").is_file())
+                && (cache.join("index.sqlite").is_file()
+                    || args.windows(2).any(|pair| pair[0] == "--open" && !pair[1].is_empty())))
     }
 
     pub(crate) fn start(args: &[String], storage: &media_browser::storage::Storage) -> Self {
@@ -638,7 +722,7 @@ impl Browser {
         let preparer = PrepareService::new_with_group_index(
             move || ctx.request_repaint(),
             !args.iter().any(|s| s == "--prepare-legacy-completed-cache"),
-            args.iter().any(|s| s == "--prepare-cached-sort-keys"),
+            !args.iter().any(|s| s == "--prepare-legacy-sort-keys"),
             !args.iter().any(|s| s == "--prepare-legacy-group-index"),
         );
         let ctx = cc.egui_ctx.clone();
@@ -808,6 +892,7 @@ impl Browser {
             snapshot: None,
             prepared: None,
             sidebar: None,
+            tree_rows: None,
             tree_collapsed: HashSet::new(),
             auto_fold_empty: config.auto_fold_empty,
             automatic_collapsed: Arc::new(HashSet::new()),
@@ -854,6 +939,7 @@ impl Browser {
             path_editing: false,
             focus_path: false,
             detail_open_frame: 0,
+            detail_backward: false,
             selection_anchor: None,
             preview_controls_rect: None,
             preview_seek_rect: None,
@@ -911,6 +997,8 @@ impl Browser {
             selected_folders: HashSet::new(),
             shell_state: None,
             shell_result: None,
+            list_still_since: Instant::now(),
+            thumbnail_keys: HashMap::new(),
             textures: HashMap::new(),
             texture_bytes: 0,
             frame: 0,
@@ -1039,11 +1127,14 @@ impl Browser {
         self.refresh_pending = false;
         self.scan_busy = true;
         self.root_text = display_path(&state.root);
+        self.list_still_since = Instant::now();
+        self.thumbnail_keys.clear();
         self.scroll_y = 0.;
         self.scroll_override = Some(0.);
         self.status = media_browser::ui_text!(msg_06defd29f465).into();
         if !preserve_tree {
             self.sidebar = None;
+            self.tree_rows = None;
             self.tree_collapsed.clear();
             self.tree_auto_expanded.clear();
             self.folder_resume_anchors.clear();
@@ -1188,7 +1279,7 @@ impl Browser {
         });
         let pending_geometry = self.prepared.as_ref().map_or(0, |p| {
             p.layout
-                .sizing_rows
+                .sizing_in(self.scroll_y, self.scroll_y + self.viewport_height)
                 .iter()
                 .filter(|r| {
                     r.rect.bottom() >= self.scroll_y
@@ -1423,7 +1514,18 @@ impl Browser {
         let upload_began = Instant::now();
         let mut uploaded_this_frame = 0;
         let mut extra_upload_bytes = 0usize;
-        for slot in 0..4 {
+        // Drain small ready thumbnails faster on the opening viewport.
+        // Allow up to six additional small images only at rest, with
+        // frame-time feedback. Keep the same 2 ms deadline and GPU cap.
+        let burst = self.scroll_y == 0. && self.preview_active.is_none()
+            && self.detail.is_none() && self.visible_videos.is_empty()
+            && self.list_animations.entries.is_empty() && !self.list_regions.is_empty()
+            && self.texture_bytes < 128 * 1024 * 1024
+            && ctx.input(|i| i.unstable_dt <= 0.018 && !i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. }))
+                && i.smooth_scroll_delta == Vec2::ZERO && !i.pointer.any_down());
+        let extra_limit = if burst { 4usize } else { 2usize } * 1024 * 1024;
+        let slots = if self.scroll_y == 0. && self.preview_active.is_none() { 8 } else { 4 };
+        for slot in 0..slots {
             let event = if slot < 2 {
                 self.thumbnails.poll()
             } else {
@@ -1434,7 +1536,7 @@ impl Browser {
                             .texture_bytes()
                             .saturating_add(self.list_animations.texture_bytes()),
                 );
-                let remaining = (2usize * 1024 * 1024)
+                let remaining = extra_limit
                     .saturating_sub(extra_upload_bytes)
                     .min(headroom);
                 if !self.adaptive_photo_uploads
@@ -1447,7 +1549,7 @@ impl Browser {
                 }
                 self.thumbnails.poll_visible_list_pixels(
                     remaining,
-                    self.adaptive_video_posters,
+                    self.adaptive_video_posters && !burst,
                     |id| self.list_regions.contains_key(&id),
                 )
             };
@@ -1464,11 +1566,7 @@ impl Browser {
                         self.apply_thumbnail_metadata(&event.job, &pixels.meta);
                         continue;
                     }
-                    let size = [
-                        pixels.image.width() as usize,
-                        pixels.image.height() as usize,
-                    ];
-                    let bytes = pixels.image.as_raw().len();
+                    let bytes = pixels.image.bytes();
                     uploaded_this_frame += 1;
                     if slot >= 2 {
                         extra_upload_bytes += bytes;
@@ -1477,8 +1575,7 @@ impl Browser {
                             self.extra_video_posters += 1;
                         }
                     }
-                    let image =
-                        egui::ColorImage::from_rgba_unmultiplied(size, pixels.image.as_raw());
+                    let image = pixels.image.into_color();
                     let texture = ctx.load_texture(&event.key, image, egui::TextureOptions::LINEAR);
                     if let Some(old) = self.textures.insert(
                         event.key,
@@ -1527,6 +1624,7 @@ impl Browser {
         if thumbnail_results_processed >= 2 {
             ctx.request_repaint();
         }
+        let before_trim = self.textures.len();
         if self.detail.is_none() {
             self.texture_bytes = trim_inactive_list_textures_with_policy(
                 &mut self.textures,
@@ -1535,24 +1633,14 @@ impl Browser {
                 self.adaptive_photo_uploads && self.compact_list_retention,
             );
         }
-        while self.texture_bytes
-            + self
-                .animation
-                .texture_bytes()
-                .saturating_add(self.list_animations.texture_bytes())
-            > 256 * 1024 * 1024
-        {
-            let Some(key) = self
-                .textures
-                .iter()
-                .min_by_key(|(_, e)| e.last_frame)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            if let Some(entry) = self.textures.remove(&key) {
-                self.texture_bytes = self.texture_bytes.saturating_sub(entry.bytes);
-            }
+        let animation_bytes = self.animation.texture_bytes()
+            .saturating_add(self.list_animations.texture_bytes());
+        let remaining = (256usize * 1024 * 1024).saturating_sub(animation_bytes);
+        self.texture_bytes = trim_textures_to_budget(
+            &mut self.textures, self.texture_bytes, remaining, |_| true,
+        );
+        if let Some(benchmark) = &mut self.benchmark {
+            benchmark.record_eviction(before_trim - self.textures.len());
         }
     }
     fn job(&self, record: &MediaRecord, bucket: u32, priority: u8) -> ThumbJob {
@@ -1595,6 +1683,10 @@ impl Browser {
         if self.trash_releasing() || self.trash_blocks_media(id) || self.rotation.is_some() {
             return;
         }
+        // Follow view order, including descending sorts and filtered sequences.
+        self.detail_backward = self.detail.as_ref().zip(self.prepared.as_ref())
+            .and_then(|(v, p)| p.position(v.id).zip(p.position(id)))
+            .is_some_and(|(from, to)| to < from);
         if self.detail.is_none() {
             self.begin_media_motion(id, false);
         } else {
@@ -1879,21 +1971,15 @@ impl Browser {
         }
         ui.add_space(6.);
         let stale = snapshot.generation != self.generation;
+        let filtered = self.filtered_tree_rows(&tree, current.as_deref());
+        let order = filtered.as_deref().unwrap_or(&tree.order);
+        let row_height = if self.workspace.appearance.compact { 40. } else { 46. };
+        ui.spacing_mut().item_spacing.y = 2.;
         egui::ScrollArea::vertical()
             .id_salt("glimpse-directory-tree")
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.;
-                for &index in &tree.order {
+            .show_rows(ui, row_height, order.len(), |ui, range| {
+                for &index in &order[range] {
                     let dir = &snapshot.directories[index];
-                    if self.trash_hides_folder(&dir.path) { continue; }
-                    if dir
-                        .path
-                        .ancestors()
-                        .skip(1)
-                        .any(|p| self.tree_folder_collapsed(p) && !current.as_ref().is_some_and(|c| c.starts_with(p)))
-                    {
-                        continue;
-                    }
                     let depth = dir
                         .path
                         .strip_prefix(&snapshot.root)
@@ -1901,14 +1987,7 @@ impl Browser {
                         .unwrap_or(0);
                     let indent = (depth as f32 * 16.).min((ui.available_width() - 110.).max(0.));
                     let (row, hover) = ui.allocate_exact_size(
-                        egui::vec2(
-                            ui.available_width(),
-                            if self.workspace.appearance.compact {
-                                40.
-                            } else {
-                                46.
-                            },
-                        ),
+                        egui::vec2(ui.available_width(), row_height),
                         egui::Sense::hover(),
                     );
                     let chosen = current.as_ref() == Some(&dir.path);
@@ -1959,6 +2038,8 @@ impl Browser {
                             )
                             .clicked()
                         {
+                            self.tree_rows = None;
+                            ui.ctx().request_repaint();
                             if self.tree_folder_collapsed(&dir.path) {
                                 self.tree_collapsed.remove(&dir.path);
                                 self.tree_auto_expanded.insert(dir.path.clone());
@@ -2138,6 +2219,20 @@ impl Browser {
             // inserted first. Detail pixels keep priority0. Nearby geometry
             // shares priority3 with pixel prefetch, inserted first; all
             // per-frame/job caps stay fixed.
+            // The normal JPEG preview reports oriented dimensions before decoding.
+            // Let the first four visible probes do both jobs while layout is empty.
+            // Keep those requests alive after metadata arrives until the first
+            // authoritative card layout can take over their request keys.
+            let initial = if prepared.layout.rectangles.is_empty() && viewport.min.y == 0.
+                && self.detail.is_none() && !media_browser::media_path::virtual_hint(&prepared.snapshot.root)
+            {
+                viewport_geometry_requests(&prepared.layout, viewport.min.y, viewport.max.y,
+                    4, false, |_| false).into_iter().filter_map(|(id, priority)| {
+                        let record = &prepared.snapshot.files[*prepared.lookup.get(&id)?];
+                        (priority == 2 && record.file.kind == MediaKind::Image
+                            && first_preview_jpeg(&record.file.path)).then_some(id)
+                    }).collect::<Vec<_>>()
+            } else { Vec::new() };
             for (id, priority) in viewport_geometry_requests(
                 &prepared.layout,
                 viewport.min.y,
@@ -2147,7 +2242,7 @@ impl Browser {
                     .as_ref()
                     .is_some_and(|b| b.legacy_sizing_priority),
                 |id| {
-                    prepared.lookup.get(&id).is_some_and(|index| {
+                    !initial.contains(&id) && prepared.lookup.get(&id).is_some_and(|index| {
                         self.dimension_hints.contains(
                             self.generation,
                             id,
@@ -2173,10 +2268,26 @@ impl Browser {
                         4 if !prefetch_first => 3,
                         _ => priority,
                     };
-                    jobs.push(self.job(&prepared.snapshot.files[*index], 0, effective));
+                    let record = &prepared.snapshot.files[*index];
+                    if effective == 1 && initial.contains(&id) {
+                        let key = ThumbnailKey::resolve(&mut self.thumbnail_keys, record, 64);
+                        if !self.failures.contains_key(&key) && !self.textures.contains_key(&key) {
+                            let mut preview = self.job(record, 64, effective);
+                            preview.decode_bucket = thumbnail_bucket(
+                                prepared.layout.column_width * ui.ctx().pixels_per_point());
+                            jobs.push(preview);
+                            continue;
+                        }
+                        if self.dimension_hints.contains(self.generation, id, &record.file.fingerprint) {
+                            continue;
+                        }
+                    }
+                    jobs.push(self.job(record, 0, effective));
                 }
             }
-            for pending in &prepared.layout.sizing_rows {
+            for pending in prepared.layout.sizing_in(
+                viewport.min.y - viewport.height(), viewport.max.y + viewport.height(),
+            ) {
                 if pending.rect.bottom() < viewport.min.y - viewport.height()
                     || pending.rect.y > viewport.max.y + viewport.height()
                 {
@@ -2236,6 +2347,13 @@ impl Browser {
             } else {
                 viewport.height()
             };
+            let movement = viewport.min.y - self.scroll_y;
+            if movement != 0. {
+                self.list_still_since = Instant::now();
+            }
+            let mut nearby = Vec::new();
+            let mut visible_bytes = 0usize;
+            let compact = self.adaptive_photo_uploads && self.compact_list_retention;
             for card in prepared
                 .layout
                 .visible_cards(viewport.min.y - prefetch, viewport.max.y + prefetch)
@@ -2251,9 +2369,18 @@ impl Browser {
                     } else {
                         3
                     };
-                let key = self.progressive_job(record, bucket, priority, jobs);
-                if card.rect.bottom() < viewport.min.y || card.rect.y > viewport.max.y {
+                if priority == 3 {
+                    let above = card.rect.bottom() < viewport.min.y;
+                    if compact && ((movement > 0. && above) || (movement < 0. && !above)) {
+                        continue;
+                    }
+                    let distance = (viewport.min.y - card.rect.bottom()).max(card.rect.y - viewport.max.y);
+                    nearby.push((distance, record));
                     continue;
+                }
+                let key = self.progressive_job(record, bucket, priority, jobs);
+                if let Some(entry) = self.textures.get(&key) {
+                    visible_bytes += entry.bytes;
                 }
                 let rect = to_rect(card.rect, origin);
                 self.list_regions.insert(card.id, rect);
@@ -2439,6 +2566,38 @@ impl Browser {
                 }
                 response.context_menu(|ui| self.media_menu(ui, record));
                 response.on_hover_text(display_path(&record.file.path));
+            }
+            if compact {
+                // While moving, give workers a runway in the direction of travel.
+                // Once stationary, do not keep evicting and rereading the next screen.
+                let slots = if movement == 0. { prefetch_slots(bucket, visible_bytes) } else { 128 };
+                if nearby.len() > slots {
+                    // Stable ties keep a still viewport from rotating requests between columns.
+                    nearby.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    if movement == 0. && self.detail.is_none() && self.preview_active.is_none() {
+                        let delay = Duration::from_millis(400);
+                        if self.list_still_since.elapsed() >= delay {
+                            // Beyond the GPU retention window only prepare bounded local
+                            // JPEGs on disk. No visible upload or full-size image job.
+                            let mut remaining = 64;
+                            for (_, record) in &nearby[slots..] {
+                                if record.file.kind == MediaKind::Image && record.file.path.extension()
+                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
+                                    && !media_browser::media_path::virtual_hint(&record.file.path) {
+                                    jobs.push(self.job(record, bucket, crate::thumbnails::IDLE_JPEG));
+                                    remaining -= 1;
+                                    if remaining == 0 { break; }
+                                }
+                            }
+                        } else {
+                            ui.ctx().request_repaint_after(delay.saturating_sub(self.list_still_since.elapsed()));
+                        }
+                    }
+                    nearby.truncate(slots);
+                }
+            }
+            for (_, record) in nearby {
+                self.progressive_job(record, bucket, 3, jobs);
             }
         });
         self.scroll_y = output.state.clamped_offset().y;
@@ -2744,7 +2903,6 @@ impl eframe::App for Browser {
         self.features_tick(&ctx);
         self.motion_rect = None;
         self.frame_textures.clear();
-        self.visible_videos.clear();
         self.preview_controls_rect = None;
         self.preview_seek_rect = None;
         self.preview_volume_rect = None;
@@ -2794,6 +2952,7 @@ impl eframe::App for Browser {
             self.navigate(root, false);
         }
         self.poll(&ctx);
+        self.visible_videos.clear();
 
         if let Some(benchmark) = &mut self.benchmark {
             let (ready, media, height) = self
@@ -2992,7 +3151,7 @@ impl eframe::App for Browser {
                 {
                     self.snapshot_image(&ctx, &path.with_extension("png").to_string_lossy());
                 }
-                rows.push(serde_json::json!({"elapsed_ms":elapsed.as_secs_f64()*1000.,"visible_ready":ready,"visible_clear_ready":clear_ready,"visible_pending_geometry":pending_geometry,"visible_cards":self.list_regions.len(),"scan_complete":!self.scan_busy,"metadata_ready":self.snapshot.as_ref().map_or(0, |s| s.files.iter().filter(|m|m.width.is_some()).count()),"media":self.snapshot.as_ref().map_or(0,|s|s.files.len()),"layout":self.prepared.as_ref().map(|p|serde_json::json!({"geometry":format!("{:016x}",layout_geometry_digest(&p.layout)),"cards":p.layout.rectangles.len(),"metadata_ready":p.snapshot.files.iter().filter(|m|m.width.is_some()).count(),"scroll_y":self.scroll_y})),"decoded":self.decoded,"cache_hits":self.cache_hits,"failures":self.failures.len(),"thumbnail_pipeline":self.thumbnails.stats(),"visible_gif_stats":self.list_animations.stats(),"visible_gif_texture_bytes":self.list_animations.texture_bytes(),"visible_gif_frames":self.list_animations.entries.iter().map(|(id,e)|serde_json::json!({"id":id,"sequence":e.sequence,"cycle":e.cycle,"ended":e.ended,"error":e.error})).collect::<Vec<_>>(),"texture_retention_policy":if self.adaptive_photo_uploads && self.compact_list_retention {"hot-plus16MiB-soft128MiB"} else {"legacy-double-hot-soft256MiB"},"texture_extra_video_posters":self.extra_video_posters,"texture_poster_policy":if self.adaptive_video_posters {"visible-list-posters-with-cpu-byte-guards"} else {"legacy-photo-only-no-active-video"},"texture_submission_policy":if self.adaptive_photo_uploads {"visible-photo-max4-cpu2ms-extra2MiB"} else {"fixed2"},"texture_extra_submissions":self.upload_extra_total,"texture_max_submissions_per_frame":self.upload_max_per_frame,"texture_extra_bytes_max":self.upload_extra_bytes_max,"texture_prepare_max_ms":self.upload_prepare_max_ms,"metadata_index_batch_counts":self.library.metadata_batch_counts(),"video_first_ready_render_ms":self.player.as_ref().and_then(|p|p.lock().ok().and_then(|p|p.first_ready_render_ms))}));
+                rows.push(serde_json::json!({"elapsed_ms":elapsed.as_secs_f64()*1000.,"visible_ready":ready,"visible_clear_ready":clear_ready,"visible_pending_geometry":pending_geometry,"visible_cards":self.list_regions.len(),"scan_complete":!self.scan_busy,"metadata_ready":self.snapshot.as_ref().map_or(0, |s| s.files.iter().filter(|m|m.width.is_some()).count()),"media":self.snapshot.as_ref().map_or(0,|s|s.files.len()),"layout":self.prepared.as_ref().map(|p|serde_json::json!({"geometry":format!("{:016x}",layout_geometry_digest(&p.layout)),"cards":p.layout.rectangles.len(),"metadata_ready":p.snapshot.files.iter().filter(|m|m.width.is_some()).count(),"scroll_y":self.scroll_y})),"decoded":self.decoded,"cache_hits":self.cache_hits,"failures":self.failures.len(),"thumbnail_pipeline":self.thumbnails.stats(),"visible_gif_stats":self.list_animations.stats(),"visible_gif_texture_bytes":self.list_animations.texture_bytes(),"visible_gif_frames":self.list_animations.entries.iter().map(|(id,e)|serde_json::json!({"id":id,"sequence":e.sequence,"cycle":e.cycle,"ended":e.ended,"error":e.error})).collect::<Vec<_>>(),"texture_retention_policy":if self.adaptive_photo_uploads && self.compact_list_retention {"hot-plus16MiB-soft128MiB"} else {"legacy-double-hot-soft256MiB"},"texture_extra_video_posters":self.extra_video_posters,"texture_poster_policy":if self.adaptive_video_posters {"visible-list-posters-with-cpu-byte-guards"} else {"legacy-photo-only-no-active-video"},"texture_submission_policy":if self.adaptive_photo_uploads {"visible-photo-top8-else4-cpu2ms-extra2MiB-static-photo4MiB"} else {"fixed2"},"texture_extra_submissions":self.upload_extra_total,"texture_max_submissions_per_frame":self.upload_max_per_frame,"texture_extra_bytes_max":self.upload_extra_bytes_max,"texture_prepare_max_ms":self.upload_prepare_max_ms,"metadata_index_batch_counts":self.library.metadata_batch_counts(),"video_first_ready_render_ms":self.player.as_ref().and_then(|p|p.lock().ok().and_then(|p|p.first_ready_render_ms))}));
                 if let Some(prepared) = &self.prepared {
                     let row = rows.last_mut().unwrap();
                     row["layout"]["build_ms"] = serde_json::json!(prepared.build_ms);
@@ -3238,6 +3397,79 @@ mod scrolling_tests {
     use super::*;
 
     #[test]
+    fn cold_start_overlaps_explicit_open_and_respects_serial_mode() {
+        let cache = Path::new("target/missing-startup-test-index");
+        let args = vec!["--open".to_owned(), "album".to_owned()];
+        assert!(StartupLibrary::should_overlap(&args, cache));
+        assert!(!StartupLibrary::should_overlap(&args[..1], cache));
+        let mut serial = args;
+        serial.push("--startup-serial-library".to_owned());
+        assert!(!StartupLibrary::should_overlap(&serial, cache));
+        assert!(first_preview_jpeg(Path::new("local.JpEg")));
+        assert!(!first_preview_jpeg(Path::new("local.png")));
+        #[cfg(windows)]
+        assert!(!first_preview_jpeg(Path::new(r"\\server\media\local.jpg")));
+    }
+
+    #[test]
+    fn resident_thumbnail_key_requires_exact_path_version_kind_and_size() {
+        let hit = ThumbnailKey {
+            path: "album/a.jpg".into(),
+            version: Fingerprint { bytes: 10, modified_ns: 7 },
+            kind: MediaKind::Image,
+            bucket: 512,
+            key: "cached".into(),
+        };
+        let mut record = MediaRecord {
+            id: 1, file: media_browser::domain::MediaFile {
+                path: hit.path.clone(), parent: "album".into(),
+                kind: hit.kind, fingerprint: hit.version.clone(),
+            },
+            width: None, height: None, duration_ms: None, revision: 0, error: None,
+        };
+        let mut keys = HashMap::new();
+        let original = ThumbnailKey::resolve(&mut keys, &record, 256);
+        for bucket in [512, 1024, 256, 64, 512, 256] {
+            let job = ThumbJob {
+                generation: 1, id: record.id, file: record.file.clone(),
+                bucket, decode_bucket: bucket, region: None, priority: 1,
+            };
+            assert_eq!(ThumbnailKey::resolve(&mut keys, &record, bucket), job.key());
+        }
+        assert_eq!(keys.len(), 4);
+        assert!(hit.matches(&record, 512));
+        assert!(!hit.matches(&record, 256));
+        record.file.path = "album/./a.jpg".into();
+        assert!(!hit.matches(&record, 512));
+        record.file.path = hit.path.clone();
+        record.file.kind = MediaKind::Video;
+        assert!(!hit.matches(&record, 512));
+        record.file.kind = hit.kind;
+        record.file.fingerprint.modified_ns += 1;
+        assert!(!hit.matches(&record, 512));
+        assert_ne!(ThumbnailKey::resolve(&mut keys, &record, 256), original);
+        for i in 1..=1100 {
+            record.id = i;
+            ThumbnailKey::resolve(&mut keys, &record, 256);
+            assert!(keys.len() <= 1024);
+        }
+    }
+
+    #[test]
+    fn prefetch_respects_both_inactive_and_total_texture_space() {
+        let mib = 1024 * 1024;
+        for bucket in [256, 512, 1024] {
+            let bytes = (bucket as usize).pow(2) * 4 + 64 * 64 * 4;
+            for used in [0, 100, 121, 127, 128, 160] {
+                let slots = prefetch_slots(bucket, used * mib);
+                assert!(slots * bytes <= 15 * mib);
+                assert!(slots * bytes <= (128 * mib).saturating_sub(used * mib));
+                assert_eq!(slots > 0, used < 127);
+            }
+        }
+    }
+
+    #[test]
     fn visible_empty_column_does_not_wait_for_a_below_screen_sizing_label() {
         use media_browser::layout::{MasonryLayout, Rect as LayoutRect, SizingRow};
         let mut layout = MasonryLayout::default();
@@ -3361,6 +3593,38 @@ mod scrolling_tests {
         assert_eq!(hints.versions.len(), 1);
         assert!(!hints.contains(2, 257, &version));
         assert!(hints.contains(2, 1, &changed));
+    }
+
+    #[test]
+    fn batched_eviction_matches_repeated_oldest_for_ties_and_mixed_sizes() {
+        let ctx = egui::Context::default();
+        let handle = ctx.load_texture("evict", egui::ColorImage::filled([1,1], egui::Color32::WHITE), Default::default());
+        for count in [0usize, 1, 3, 4, 9, 257, 1024] {
+            let make = |i: usize| TextureEntry {
+                texture: handle.clone(), bytes: 4 + i % 13 * 2048,
+                last_frame: (i % 7) as u64, source_size: (1,1),
+            };
+            for limit in [0, 1, 5, 7] {
+                for budget in [0, 10_000, 1_000_000, usize::MAX] {
+                    let mut map: HashMap<_,_> = (0..count).map(|i| (i.to_string(), make(i))).collect();
+                    let total = map.values().map(|e| e.bytes).sum::<usize>();
+                    let mut order: Vec<_> = map.iter().filter(|(_,e)| e.last_frame < limit)
+                        .map(|(k,e)| (k.clone(), e.last_frame, e.bytes)).collect();
+                    order.sort_by_key(|x| x.1);
+                    let mut expected = total;
+                    let mut removed = HashSet::new();
+                    for (key, _, size) in order {
+                        if expected <= budget { break; }
+                        expected -= size;
+                        removed.insert(key);
+                    }
+                    assert_eq!(trim_textures_to_budget(&mut map,total,budget,|e|e.last_frame < limit),expected);
+                    assert_eq!(map.len() + removed.len(), count);
+                    assert!(map.keys().all(|key| !removed.contains(key)));
+                    assert_eq!(map.values().map(|e|e.bytes).sum::<usize>(), expected);
+                }
+            }
+        }
     }
 
     #[test]
@@ -3591,6 +3855,12 @@ fn to_rect(rect: media_browser::layout::Rect, origin: Pos2) -> Rect {
 fn contain(rect: Rect, size: Vec2) -> Rect {
     let scale = (rect.width() / size.x).min(rect.height() / size.y);
     Rect::from_center_size(rect.center(), size * scale)
+}
+fn first_preview_jpeg(path: &Path) -> bool {
+    !media_browser::media_path::virtual_hint(path)
+        && path.extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg")
+        })
 }
 fn thumbnail_bucket(width: f32) -> u32 {
     if width <= 256. {

@@ -47,29 +47,41 @@ pub struct Page {
     pub video: bool,
 }
 
-pub fn pages(items: &[Item], size: usize) -> Vec<Page> {
+/// Pages partition the existing view. No per-file path copies or per-page ID lists.
+pub fn page_ranges<'a>(
+    len: usize,
+    size: usize,
+    item: impl Fn(usize) -> (MediaKind, &'a std::path::Path),
+) -> Vec<std::ops::Range<usize>> {
     let size = size.clamp(1, 5);
-    let mut result = Vec::new();
+    let mut ranges = Vec::with_capacity(len.div_ceil(size));
     let mut at = 0;
-    while at < items.len() {
+    while at < len {
         let start = at;
+        let (kind, parent) = item(start);
         at += 1;
-        let video = items[start].kind == MediaKind::Video;
-        if !video {
-            while at < items.len()
-                && at - start < size
-                && items[at].kind == MediaKind::Image
-                && items[at].parent == items[start].parent
-            {
+        if kind == MediaKind::Image {
+            while at < len && at - start < size && item(at) == (MediaKind::Image, parent) {
                 at += 1;
             }
         }
-        result.push(Page {
-            ids: items[start..at].iter().map(|i| i.id).collect(),
-            video,
-        });
+        ranges.push(start..at);
     }
-    result
+    ranges
+}
+
+pub fn page_for(ranges: &[std::ops::Range<usize>], position: usize) -> Option<usize> {
+    let i = ranges.partition_point(|r| r.end <= position);
+    ranges.get(i).filter(|r| r.contains(&position)).map(|_| i)
+}
+
+pub fn pages(items: &[Item], size: usize) -> Vec<Page> {
+    page_ranges(items.len(), size, |i| (items[i].kind, &items[i].parent))
+        .into_iter()
+        .map(|range| Page {
+            video: items[range.start].kind == MediaKind::Video,
+            ids: items[range].iter().map(|i| i.id).collect(),
+        }).collect()
 }
 
 /// Consider every ordered row partition and its transpose (at most 32 choices).
@@ -196,6 +208,20 @@ impl Clock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn page_search_handles_boundaries_and_mixed_media() {
+        let rows = [("a", MediaKind::Image), ("a", MediaKind::Image),
+                    ("a", MediaKind::Video), ("a", MediaKind::Image),
+                    ("b", MediaKind::Image)];
+        let ranges = page_ranges(rows.len(), 3, |i| (rows[i].1, rows[i].0.as_ref()));
+        assert_eq!(ranges, [0..2, 2..3, 3..4, 4..5]);
+        for (i, page) in [0, 0, 1, 2, 3].into_iter().enumerate() {
+            assert_eq!(page_for(&ranges, i), Some(page));
+        }
+        assert_eq!(page_for(&ranges, 5), None);
+        assert_eq!(page_for(&[], 0), None);
+    }
+
     #[test]
     fn mixed_pages_preserve_order_and_never_group_videos_or_cross_folders() {
         let items: Vec<_> = (0..10)

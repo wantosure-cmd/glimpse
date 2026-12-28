@@ -64,6 +64,12 @@ impl Prepared {
         }
     }
 
+    pub fn previous_video_before(&self, index: usize) -> Option<MediaId> {
+        let videos = &self.navigation.videos;
+        let slot = videos.partition_point(|&pos| pos < index).checked_sub(1)?;
+        Some(self.view.sequence[videos[slot]])
+    }
+
     pub fn next_video_after(&self, index: usize) -> Option<MediaId> {
         let videos = &self.navigation.videos;
         let slot = videos.partition_point(|&pos| pos <= index);
@@ -111,7 +117,7 @@ impl PreparedTree {
 // Dimensions, duration, errors and scan progress do not change ordering/grouping.
 // Compare every input that does, on the worker; never trust generation alone.
 fn same_view_inputs(a: &LibrarySnapshot, b: &LibrarySnapshot) -> bool {
-    a.generation == b.generation
+    std::ptr::eq(a, b) || a.generation == b.generation
         && a.root == b.root
         && a.files.len() == b.files.len()
         && a.directories.len() == b.directories.len()
@@ -229,15 +235,6 @@ impl PrepareService {
                 );
                 let mut effective_collapsed = request.collapsed.clone();
                 effective_collapsed.extend(automatic_collapsed.iter().cloned());
-                let layout = MasonryLayout::build_stable(
-                    visible,
-                    &view,
-                    request.width,
-                    request.target_width,
-                    &effective_collapsed,
-                    request.gap,
-                    request.previous.as_ref().map(|p| &p.layout),
-                );
                 let lookup: Arc<HashMap<MediaId, usize>> = reusable
                     .map(|previous| previous.lookup.clone())
                     .unwrap_or_else(|| {
@@ -251,6 +248,16 @@ impl PrepareService {
                                 .collect(),
                         )
                     });
+                let layout = MasonryLayout::build_indexed(
+                    &request.snapshot,
+                    &view,
+                    request.width,
+                    request.target_width,
+                    &effective_collapsed,
+                    request.gap,
+                    request.previous.as_ref().map(|p| &p.layout),
+                    &lookup,
+                );
                 let charset = CHARSET.get_or_init(|| {
                     include_str!("../assets/ui-charset.txt")
                         .chars()
@@ -444,6 +451,8 @@ mod tests {
         assert_eq!(all.position(3), Some(0));
         assert_eq!(all.next_video_after(0), Some(1));
         assert_eq!(all.next_video_after(2), None);
+        assert_eq!(all.previous_video_before(2), Some(3));
+        assert_eq!(all.previous_video_before(0), None);
         settings.filter = view::MediaFilter::Images;
         let images = prepare(&service, data, settings, Some(all), 2);
         assert_eq!(images.selected_in_view(&ids).copied().collect::<Vec<_>>(), [2]);

@@ -180,11 +180,13 @@ impl Browser {
                     ),
                 );
                 self.detail_layout.seek = Some(seek.rect);
-                if seek.hovered() && !seek.dragged() && duration > 0. && p.ready() && self.player_media == Some(id) {
+                if (seek.hovered() || seek.dragged()) && duration > 0. && p.ready() && self.player_media == Some(id) {
                     if let Some(prepared) = &self.prepared {
                         if let Some(i) = prepared.lookup.get(&id) {
                             let record = &prepared.snapshot.files[*i];
-                            self.preview.show(ui, &seek, duration, self.generation, record, self.video_turn(record));
+                            let angle = self.video_turn(record);
+                            let generation = self.generation;
+                            self.preview.show(ui, &seek, duration, generation, record, angle);
                         }
                     }
                 }
@@ -865,7 +867,7 @@ impl Browser {
             if let Some(next) =
                 self.detail_target(prepared, current, 1, self.presentation.prefs.repeat, false)
             {
-                for id in self.presentation.ids(next) {
+                for &id in self.presentation.ids(prepared, &next) {
                     if let Some(record) = prepared
                         .lookup
                         .get(&id)
@@ -884,8 +886,11 @@ impl Browser {
         let Some(index) = prepared.position(current) else {
             return;
         };
+        let backward = self.presentation.mode == presentation_ui::Mode::Manual
+            && index > 0 && (self.detail_backward || index + 1 == sequence.len());
+        let adjacent = if backward { index - 1 } else { index + 1 };
         if let Some(record) = sequence
-            .get(index + 1)
+            .get(adjacent)
             .and_then(|id| prepared.lookup.get(id))
             .map(|i| &prepared.snapshot.files[*i])
         {
@@ -917,8 +922,12 @@ impl Browser {
                 }
             }
         }
-        // The next video can follow an image: the EOF Next policy skips images.
-        let next_video = prepared.next_video_after(index)
+        // Reuse the single bounded worker for the likely direction.
+        let next_video = if backward {
+            prepared.previous_video_before(index).or_else(|| prepared.next_video_after(index))
+        } else {
+            prepared.next_video_after(index)
+        }
             .and_then(|id| prepared.lookup.get(&id))
             .map(|i| &prepared.snapshot.files[*i]);
         if let Some(record) = next_video {
@@ -1056,14 +1065,12 @@ impl Browser {
                 } else { rect.shrink(1.) };
                 ui.painter().rect_filled(rect, modern_ui::CONTROL_RADIUS,
                     if selected { ui.visuals().selection.bg_fill } else { modern_ui::SURFACE });
-                let job = self.job(record, 256, 1);
-                let key = job.key();
-                // Reuse full-frame list textures with the same file fingerprint.
+                let key = ThumbnailKey::resolve(&mut self.thumbnail_keys, record, 256);
+                // Keep the same texture preference, checking residency every frame.
                 let texture = self.texture(&key).or_else(|| {
-                    let mut larger = job.clone();
                     [512, 1024].into_iter().find_map(|bucket| {
-                        larger.bucket = bucket;
-                        self.texture(&larger.key())
+                        let larger = ThumbnailKey::resolve(&mut self.thumbnail_keys, record, bucket);
+                        self.texture(&larger)
                     })
                 });
                 if let Some(texture) = texture {
@@ -1085,7 +1092,7 @@ impl Browser {
                     );
                     response.clone().on_hover_text(error);
                 } else {
-                    pending.push((index.abs_diff(current), job));
+                    pending.push((index.abs_diff(current), self.job(record, 256, 1)));
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,

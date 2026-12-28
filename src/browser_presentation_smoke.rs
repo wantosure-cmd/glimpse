@@ -241,7 +241,7 @@ impl PresentationSmoke {
             }
             19 => {
                 if let Some(d) = &b.detail {
-                    for id in b.presentation.ids(d.id) {
+                    for &id in b.presentation.ids(&p, &d.id) {
                         if !self.seen.contains(&id) {
                             self.seen.push(id);
                         }

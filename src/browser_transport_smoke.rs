@@ -28,6 +28,7 @@ impl TransportSmoke {
         self.rows.push(serde_json::json!({"name":name,"phase":self.phase,"case":self.case,"round":self.round,
             "detail":b.detail.as_ref().map(|v|v.id),"volume":b.volume,"speed":b.playback_speed,"muted":b.muted,
             "fullscreen":b.video_fullscreen.is_some(),"focus":self.focus,
+            "phase_ms":self.at.elapsed().as_secs_f64()*1000.,
             "hover_hits":b.preview.hits,"hover_decodes":b.preview.decodes,
             "player":b.player.as_ref().map(|p|{let p=p.lock().unwrap();serde_json::json!({"speed":p.number("speed"),
                 "sub_delay":p.number("sub-delay"),"audio_delay":p.number("audio-delay"),"volume":p.number("volume"),"mute":p.text("mute"),"time":p.number("time-pos"),"pause":p.text("pause"),"ready":p.has_presented_frame()})})}));
@@ -113,17 +114,44 @@ impl TransportSmoke {
                     self.capture(b,"hover-ready");
                     if self.round==0{
                         b.snapshot_image(ctx,"transport-preview.png");
-                        b.preview.clear();
-                        self.go(39);
-                    }else{self.go(3);}
+                        self.go(40);
+                    }else{
+                        b.snapshot_image(ctx,"transport-preview-fullscreen.png");
+                        self.go(3);
+                    }
                 }else if self.at.elapsed()>Duration::from_secs(10){return Err("No hover frame".into());}
+            }
+            40=>{
+                if let Some(rect)=b.detail_layout.seek {self.events.push(egui::Event::PointerMoved(rect.center()));}
+                if self.at.elapsed() >= Duration::from_millis(100) {
+                    b.preview.clear();
+                    self.go(39);
+                }
             }
             39=>{
                 if let Some(rect)=b.detail_layout.seek {self.events.push(egui::Event::PointerMoved(rect.center()));}
                 if b.preview.ready() {
                     if b.preview.hits == 0 || b.preview.decodes != 1 {return Err("Preview was decoded again".into());}
-                    self.capture(b,"hover-reused");self.go(33);
+                    self.capture(b,"hover-reused");self.go(51);
                 }else if self.at.elapsed()>Duration::from_secs(5){return Err("Preview reuse timeout".into());}
+            }
+            51 | 52 => {
+                let rect=b.detail_layout.seek.ok_or("No seek rail")?;
+                let fraction=if self.phase==51 {0.78} else {0.22};
+                let pos=egui::pos2(rect.left()+fraction*rect.width(),rect.center().y);
+                self.events.push(egui::Event::PointerMoved(pos));
+                if self.at.elapsed()>Duration::from_secs(6){return Err("Moving preview timeout".into());}
+                if b.preview.ready() && b.preview.decodes >= (self.phase-49) as u64 {
+                    if self.phase==51 {
+                        self.capture(b,"hover-forward");
+                        b.snapshot_image(ctx,"transport-forward.png");
+                        self.go(52);
+                    } else {
+                        self.capture(b,"hover-backward");
+                        b.snapshot_image(ctx,"transport-backward.png");
+                        self.go(33);
+                    }
+                }
             }
             33=>{
                 let pos=b.detail_layout.speed.ok_or("No speed menu")?.center();

@@ -116,15 +116,21 @@ pub fn build_with_caches(
 ) -> MediaView {
     let mut grouped: DirectoryIndex<Vec<&MediaRecord>> = DirectoryIndex::new(hash_groups);
     let mut counts: DirectoryIndex<Counts> = DirectoryIndex::new(hash_groups);
-    for item in &snapshot.files {
-        counts.value(item.file.parent.clone()).add(item.file.kind);
-        if matches!(
+    // SQLite normally returns adjacent records for each parent. Resolve each
+    // run once, but also support interleaved rows and fully filtered folders.
+    for run in snapshot.files.chunk_by(|a, b| a.file.parent.as_os_str() == b.file.parent.as_os_str()) {
+        let parent = &run[0].file.parent;
+        let totals = counts.value(parent.clone());
+        for item in run {
+            totals.add(item.file.kind);
+        }
+        let mut shown = run.iter().filter(|item| !matches!(
             (settings.filter, item.file.kind),
             (MediaFilter::Images, MediaKind::Video) | (MediaFilter::Videos, MediaKind::Image)
-        ) {
-            continue;
+        )).peekable();
+        if shown.peek().is_some() {
+            grouped.value(parent.clone()).extend(shown);
         }
-        grouped.value(item.file.parent.clone()).push(item);
     }
     // Keep real parent nodes even when they have no direct media.
     let paths: Vec<_> = grouped
@@ -159,7 +165,7 @@ pub fn build_with_caches(
     };
     for index in order {
         let (directory, mut records) = groups[index].take().unwrap();
-        if cache_keys {
+        if cache_keys && records.len() > 1 {
             // Build temporary keys once per record on the existing prepare worker.
             // Keep lossless path bytes as the exact former deterministic tie-break.
             let mut keyed: Vec<_> = records
@@ -174,7 +180,7 @@ pub fn build_with_caches(
                             .to_string_lossy()
                             .to_lowercase()
                     });
-                    (record, name, path_blob(&record.file.path))
+                    (record, name, std::cell::OnceCell::new())
                 })
                 .collect();
             keyed.sort_by(|a, b| {
@@ -205,7 +211,10 @@ pub fn build_with_caches(
                         field
                     }
                 })
-                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| {
+                    a.2.get_or_init(|| path_blob(&a.0.file.path))
+                        .cmp(b.2.get_or_init(|| path_blob(&b.0.file.path)))
+                })
             });
             records = keyed.into_iter().map(|entry| entry.0).collect();
         } else {
@@ -281,8 +290,18 @@ pub fn directory_order(snapshot: &LibrarySnapshot, settings: &ViewSettings, path
     let mut modified = vec![None; paths.len()];
     // Name/time ordering needs no file-byte aggregation. Complete repository
     // directory totals also make that fallback unnecessary for size sorting.
-    if settings.sort == SortField::Size && paths.iter().any(|path|
-        !snapshot.directories.iter().any(|dir| &dir.path == path)) {
+    // Probe the existing path index once per repository entry. Searching the
+    // whole directory table for each path makes a complete snapshot quadratic.
+    let missing_totals = settings.sort == SortField::Size && {
+        let mut covered = vec![false; paths.len()];
+        for dir in &snapshot.directories {
+            if let Some(&i) = lookup.get(dir.path.as_path()) {
+                covered[i] = true;
+            }
+        }
+        covered.contains(&false)
+    };
+    if missing_totals {
         for file in &snapshot.files {
             if let Some(&i) = lookup.get(file.file.parent.as_path()) {
                 bytes[i] = bytes[i].saturating_add(file.file.fingerprint.bytes);
@@ -477,6 +496,23 @@ mod tests {
             elapsed_ms: 0,
         }
     }
+    #[test]
+    fn size_order_uses_totals_and_falls_back_for_missing_directories() {
+        let mut s = snapshot();
+        let paths = vec![s.root.clone(), s.root.join("sub"), s.root.join("empty")];
+        let settings = ViewSettings { sort: SortField::Size, ..Default::default() };
+        assert_eq!(directory_order(&s, &settings, &paths), [0, 2, 1]);
+        s.directories = paths.iter().rev().map(|path| DirectoryRecord {
+            path: path.clone(), parent: path.parent().map(std::path::Path::to_owned),
+            modified_ns: None, recursive_bytes: if path == &paths[2] { 100 } else { 1 },
+            direct: Counts::default(), recursive: Counts::default(),
+            state: ScanState::Complete, subtree_complete: true,
+        }).collect();
+        assert_eq!(directory_order(&s, &settings, &paths), [0, 1, 2]);
+        s.directories.remove(0);
+        assert_eq!(directory_order(&s, &settings, &paths), [0, 2, 1]);
+    }
+
     #[test]
     fn folder_count_is_direct_includes_empty_and_does_not_follow_media_filter() {
         let mut s = snapshot();

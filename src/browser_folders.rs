@@ -28,8 +28,9 @@ impl Browser {
         priority: u8,
         jobs: &mut Vec<ThumbJob>,
     ) -> String {
-        let full = self.job(record, bucket, priority);
-        let key = full.key();
+        // The on-disk key is unchanged. Avoid rebuilding the encoded path,
+        // digest and job on every paint of an already resident thumbnail.
+        let key = ThumbnailKey::resolve(&mut self.thumbnail_keys, record, bucket);
         if priority <= 1 {
             // Visible posters remain hot while a video FBO covers them as well.
             if let Some(entry) = self.textures.get_mut(&key) {
@@ -59,16 +60,15 @@ impl Browser {
         // Benchmark-only experiment. Ordinary browsing preserves the user's
         // explicit soft-preview-then-clear requirement for JPEG as well.
         if record.file.kind == MediaKind::Image && bucket > 64 && !direct_jpeg {
-            let mut preview = self.job(record, 64, priority);
-            preview.decode_bucket = bucket;
-            if !self.textures.contains_key(&preview.key())
-                && !self.failures.contains_key(&preview.key())
-            {
+            let preview_key = ThumbnailKey::resolve(&mut self.thumbnail_keys, record, 64);
+            if !self.textures.contains_key(&preview_key) && !self.failures.contains_key(&preview_key) {
+                let mut preview = self.job(record, 64, priority);
+                preview.decode_bucket = bucket;
                 jobs.push(preview);
                 return key;
             }
         }
-        jobs.push(full);
+        jobs.push(self.job(record, bucket, priority));
         key
     }
     pub(super) fn folder_header(
@@ -302,8 +302,7 @@ impl Browser {
                 .get(path)
                 .filter(|anchor| {
                     self.prepared.as_ref().is_some_and(|p| {
-                        p.lookup.contains_key(&anchor.media_id)
-                            && p.view.sequence.contains(&anchor.media_id)
+                        p.position(anchor.media_id).is_some()
                     })
                 })
                 .cloned();

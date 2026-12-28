@@ -158,6 +158,12 @@ impl Browser {
         }
         hidden
     }
+    pub(super) fn hidden_tree_roots(&self) -> (&[PathBuf], &[PathBuf]) {
+        (
+            self.pending_trash.as_ref().map_or(&[], |p| p.folder_paths.as_slice()),
+            self.trash_operation.as_ref().map_or(&[], |op| op.directories.as_slice()),
+        )
+    }
     pub(super) fn trash_hides_folder(&self, path: &Path) -> bool {
         self.pending_trash.as_ref().is_some_and(|p| p.folder_paths.iter().any(|root| path.starts_with(root)))
             || self.trash_operation.as_ref().is_some_and(|op| op.directories.iter().any(|root| path.starts_with(root)))

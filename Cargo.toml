@@ -1,6 +1,6 @@
 [package]
 name = "media-browser"
-version = "0.4.82"
+version = "0.4.102"
 edition = "2024"
 description = "Glimpse - Offline native media browser for large displays"
 default-run = "media-browser"
@@ -12,7 +12,7 @@ raw-window-handle = "=0.6.2"
 eframe = { version = "=0.37.0", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 # Unify the same pinned egui instance's font feature with eframe; offline,
 # bundled monochrome fallback instead of depending on OS-installed emoji fonts.
-egui = { version = "=0.37.0", default-features = false, features = ["monochrome_emoji_fonts"] }
+egui = { version = "=0.37.0", default-features = false, features = ["monochrome_emoji_fonts", "bytemuck"] }
 resvg = { version = "=0.45.1", default-features = false }
 libloading = "=0.8.9"
 image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp", "bmp", "tiff", "gif"] }

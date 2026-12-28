@@ -17,6 +17,7 @@
     [switch]$LegacyJpegPreview,
     [switch]$LegacyNearGeometryPriority,
     [switch]$ScreenshotWorker,
+    [switch]$NoScreenshot,
     [switch]$ForegroundTestWindow,
     [switch]$ExperimentalJpegDirect
 )
@@ -49,6 +50,10 @@ $taskOutput="artifacts/p2-scroll-$Label.json"
 if(Test-Path -LiteralPath (Join-Path $taskRoot $taskOutput)){throw 'Keep previous evidence; choose a new label'}
 $taskStarted=[DateTime]::UtcNow
 $taskArguments=@('--open',$Fixture,'--data-dir',$DataDir,'--benchmark-scroll',$Seconds,'--benchmark-output',$taskOutput,'--load-metrics',('artifacts/p2-scroll-'+$Label+'-load.json'))
+if($NoScreenshot){
+    if($ScreenshotWorker){throw 'NoScreenshot is incompatible with ScreenshotWorker'}
+    $taskArguments+='--benchmark-no-screenshot'
+}
 if($ScreenshotWorker){$taskArguments+='--benchmark-screenshot-worker'}
 if($Controlled4k){$taskArguments+='--benchmark-surface-4k'}else{$taskArguments+='--fullscreen'}
 if($Fling){$taskArguments+='--benchmark-scroll-fling'}
@@ -100,6 +105,10 @@ while(-not $taskApp.HasExited){
 $taskApp.WaitForExit()
 $taskEvidence=Get-Item -LiteralPath (Join-Path $taskRoot $taskOutput)
 if($taskEvidence.LastWriteTimeUtc -lt $taskStarted){throw 'Stale benchmark evidence'}
+if($NoScreenshot){
+    $capture=(Get-Content -LiteralPath $taskEvidence.FullName -Raw -Encoding utf8 | ConvertFrom-Json).screenshot_encoding_mode
+    if($capture -ne 'disabled-diagnostic'){throw 'Program did not confirm screenshot opt-out'}
+}
 $taskCpuName=Get-ItemPropertyValue -LiteralPath 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -Name ProcessorNameString
 $taskWindows=Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 $taskResult=[pscustomobject]@{

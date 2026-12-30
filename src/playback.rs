@@ -1331,6 +1331,7 @@ mod tests {
         let mut player = Player::new(None, None).unwrap();
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("test-media");
         for name in ["test-h264-aac.mp4", "test-h264-aac.mov", "test-h264-aac.mp4"] {
+            assert!(root.join(name).is_file(), "Missing test-media/{name}. Run tools/prepare_ci_runtime.py");
             player.set("pause", "yes").unwrap();
             player.load(&root.join(name)).unwrap();
             assert!(!player.matching_path.get());

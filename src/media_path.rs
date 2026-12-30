@@ -33,8 +33,24 @@ pub fn virtual_hint(path: &Path) -> bool {
             || !text.starts_with(r"\\?\"))
 }
 
+/// Network MP4s can contain hundreds of fragments. Let the demuxer index
+/// on demand rather than scanning the entire remote file before playback.
+/// This is path classification only; never perform source IO on the UI thread.
+pub fn network_mp4(path: &Path) -> bool {
+    virtual_hint(path) && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+}
+
 #[cfg(all(test, windows))]
 mod tests {
+    #[test]
+    fn lazy_index_policy_is_limited_to_network_mp4() {
+        use super::*;
+        assert!(network_mp4(Path::new(r"\\?\UNC\server\share\camera.MP4")));
+        assert!(network_mp4(Path::new(r"U:\camera.mp4")));
+        assert!(!network_mp4(Path::new(r"\\?\C:\camera.mp4")));
+        assert!(!network_mp4(Path::new(r"\\server\share\camera.mkv")));
+        assert!(!network_mp4(Path::new("camera.mp4")));
+    }
     #[test]
     fn unc_paths_use_network_budget_including_verbatim_prefix() {
         use super::*;

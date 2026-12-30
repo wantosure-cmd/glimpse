@@ -12,7 +12,21 @@ use std::{
     time::Instant,
 };
 
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct HiddenMedia {
+    pub ids: HashSet<MediaId>,
+    pub folders: Vec<PathBuf>,
+}
+impl HiddenMedia {
+    pub fn hides_folder(&self, path: &std::path::Path) -> bool {
+        self.folders.iter().any(|root| path.starts_with(root))
+    }
+}
+
 pub struct PrepareRequest {
+    pub favorites: Option<Arc<crate::favorites::Favorites>>,
+    pub hidden: HiddenMedia,
+    pub tree: Option<Arc<LibrarySnapshot>>,
     pub revision: u64,
     pub snapshot: Arc<LibrarySnapshot>,
     pub settings: ViewSettings,
@@ -25,7 +39,46 @@ pub struct PrepareRequest {
     pub previous: Option<Arc<Prepared>>,
     pub reuse_view: bool,
 }
+struct Navigation {
+    // Indexed by snapshot slot, shared across geometry-only revisions.
+    positions: Vec<usize>,
+    videos: Vec<usize>,
+}
+impl Prepared {
+    pub fn position(&self, id: MediaId) -> Option<usize> {
+        let index = self.navigation.positions[*self.lookup.get(&id)?];
+        (index != usize::MAX).then_some(index)
+    }
+    /// Keep UI operations in view order without scanning the whole library for
+    /// a few selections. Large selections use the existing linear traversal.
+    pub fn selected_in_view<'a>(&'a self, ids: &'a HashSet<MediaId>)
+        -> Box<dyn Iterator<Item = &'a MediaId> + 'a>
+    {
+        let sequence = &self.view.sequence;
+        if ids.len() <= 64 || ids.len() <= sequence.len() / 32 {
+            let mut positions: Vec<_> = ids.iter().filter_map(|id| self.position(*id)).collect();
+            positions.sort_unstable();
+            Box::new(positions.into_iter().map(|i| &sequence[i]))
+        } else {
+            Box::new(sequence.iter().filter(|id| ids.contains(id)))
+        }
+    }
+
+    pub fn previous_video_before(&self, index: usize) -> Option<MediaId> {
+        let videos = &self.navigation.videos;
+        let slot = videos.partition_point(|&pos| pos < index).checked_sub(1)?;
+        Some(self.view.sequence[videos[slot]])
+    }
+
+    pub fn next_video_after(&self, index: usize) -> Option<MediaId> {
+        let videos = &self.navigation.videos;
+        let slot = videos.partition_point(|&pos| pos <= index);
+        videos.get(slot).map(|&pos| self.view.sequence[pos])
+    }
+}
 pub struct Prepared {
+    navigation: Arc<Navigation>,
+    pub tree: Arc<PreparedTree>,
     pub revision: u64,
     pub snapshot: Arc<LibrarySnapshot>,
     pub view: Arc<MediaView>,
@@ -39,12 +92,32 @@ pub struct Prepared {
     pub needs_full_font: bool,
     pub view_reused: bool,
     settings: ViewSettings,
+    hidden: HiddenMedia,
+}
+
+pub struct PreparedTree {
+    pub snapshot: Arc<LibrarySnapshot>,
+    pub order: Vec<usize>,
+    pub children: HashMap<PathBuf, u64>,
+}
+impl PreparedTree {
+    fn build(snapshot: Arc<LibrarySnapshot>, settings: &ViewSettings) -> Self {
+        let paths = snapshot.directories.iter().map(|d| d.path.clone()).collect::<Vec<_>>();
+        let order = view::directory_order(&snapshot, settings, &paths);
+        let mut children = HashMap::new();
+        for dir in &snapshot.directories {
+            if let Some(parent) = &dir.parent {
+                *children.entry(parent.clone()).or_default() += 1;
+            }
+        }
+        Self { snapshot, order, children }
+    }
 }
 
 // Dimensions, duration, errors and scan progress do not change ordering/grouping.
 // Compare every input that does, on the worker; never trust generation alone.
 fn same_view_inputs(a: &LibrarySnapshot, b: &LibrarySnapshot) -> bool {
-    a.generation == b.generation
+    std::ptr::eq(a, b) || a.generation == b.generation
         && a.root == b.root
         && a.files.len() == b.files.len()
         && a.directories.len() == b.directories.len()
@@ -99,7 +172,7 @@ impl PrepareService {
             // overtook its UI delivery. One shared result only, never a history.
             let mut completed: Option<Arc<Prepared>> = None;
             loop {
-                let request = {
+                let mut request = {
                     let (state, condition) = (&worker.0, &worker.1);
                     let mut state = state.lock().unwrap();
                     while state.pending.is_none() && !state.stop {
@@ -111,41 +184,58 @@ impl PrepareService {
                     state.pending.take().unwrap()
                 };
                 let began = Instant::now();
+                if let Some(favorites) = request.favorites.take() {
+                    // Copy only matches on the worker, preserving the source ordering
+                    // and directory metadata used by the existing layout.
+                    let s = &request.snapshot;
+                    request.snapshot = Arc::new(LibrarySnapshot {
+                        files: s.files.iter()
+                            .filter(|m| favorites.paths.contains(&m.file.path)).cloned().collect(),
+                        generation: s.generation,
+                        root: s.root.clone(),
+                        directories: s.directories.clone(),
+                        finished: s.finished,
+                        errors: s.errors.clone(),
+                        elapsed_ms: s.elapsed_ms,
+                    });
+                }
                 let reusable = [request.previous.as_ref(), completed.as_ref()]
                     .into_iter()
                     .flatten()
                     .find(|previous| {
                         request.reuse_view
                             && previous.settings == request.settings
+                            && previous.hidden == request.hidden
                             && same_view_inputs(&previous.snapshot, &request.snapshot)
                     });
+                let filtered = (!request.hidden.ids.is_empty() || !request.hidden.folders.is_empty()).then(|| {
+                    let mut snapshot = (*request.snapshot).clone();
+                    snapshot.files.retain(|record| {
+                        !request.hidden.ids.contains(&record.id)
+                            && !request.hidden.hides_folder(&record.file.path)
+                    });
+                    snapshot.directories.retain(|directory| !request.hidden.hides_folder(&directory.path));
+                    snapshot
+                });
+                let visible = filtered.as_ref().unwrap_or(&request.snapshot);
                 let view = reusable
                     .map(|previous| previous.view.clone())
                     .unwrap_or_else(|| {
                         Arc::new(view::build_with_caches(
-                            &request.snapshot,
+                            visible,
                             &request.settings,
                             cache_sort_keys,
                             hash_groups,
                         ))
                     });
                 let automatic_collapsed = crate::empty_folders::automatic_folds(
-                    &request.snapshot,
+                    visible,
                     request.auto_fold_empty,
                     &request.auto_expanded,
                 );
                 let mut effective_collapsed = request.collapsed.clone();
                 effective_collapsed.extend(automatic_collapsed.iter().cloned());
-                let layout = MasonryLayout::build_stable(
-                    &request.snapshot,
-                    &view,
-                    request.width,
-                    request.target_width,
-                    &effective_collapsed,
-                    request.gap,
-                    request.previous.as_ref().map(|p| &p.layout),
-                );
-                let lookup = reusable
+                let lookup: Arc<HashMap<MediaId, usize>> = reusable
                     .map(|previous| previous.lookup.clone())
                     .unwrap_or_else(|| {
                         Arc::new(
@@ -158,6 +248,16 @@ impl PrepareService {
                                 .collect(),
                         )
                     });
+                let layout = MasonryLayout::build_indexed(
+                    &request.snapshot,
+                    &view,
+                    request.width,
+                    request.target_width,
+                    &effective_collapsed,
+                    request.gap,
+                    request.previous.as_ref().map(|p| &p.layout),
+                    &lookup,
+                );
                 let charset = CHARSET.get_or_init(|| {
                     include_str!("../assets/ui-charset.txt")
                         .chars()
@@ -180,7 +280,26 @@ impl PrepareService {
                                     .any(|ch| (ch as u32) >= 0x2e80 && !charset.contains(&ch))
                             })
                     });
+                let tree_source = request.tree.clone().unwrap_or_else(|| request.snapshot.clone());
+                let tree = request.previous.as_ref().filter(|p|
+                    Arc::ptr_eq(&p.tree.snapshot, &tree_source) && p.settings == request.settings)
+                    .map(|p| p.tree.clone()).unwrap_or_else(||
+                        Arc::new(PreparedTree::build(tree_source, &request.settings)));
+                let navigation = reusable.map(|p| p.navigation.clone()).unwrap_or_else(|| {
+                    let mut positions = vec![usize::MAX; request.snapshot.files.len()];
+                    let mut videos = Vec::with_capacity(view.shown.videos as usize);
+                    for (pos, id) in view.sequence.iter().enumerate() {
+                        let slot = lookup[id];
+                        positions[slot] = pos;
+                        if request.snapshot.files[slot].file.kind == MediaKind::Video {
+                            videos.push(pos);
+                        }
+                    }
+                    Arc::new(Navigation { positions, videos })
+                });
                 let prepared = Arc::new(Prepared {
+                    navigation,
+                    tree,
                     directory_stats: reusable.map(|p|p.directory_stats.clone()).unwrap_or_else(||
                         Arc::new(view.groups.iter().map(|g|(g.directory.clone(),(g.counts,g.direct_folders))).collect())),
                     automatic_collapsed: Arc::new(automatic_collapsed),
@@ -188,7 +307,7 @@ impl PrepareService {
                     media_directories: reusable
                         .map(|p| p.media_directories.clone())
                         .unwrap_or_else(|| {
-                            Arc::new(crate::media_jump::MediaDirectoryIndex::build(&view))
+                            Arc::new(crate::media_jump::MediaDirectoryIndex::build_with_video_ids(&view, &request.snapshot.files.iter().filter(|m|m.file.kind==crate::domain::MediaKind::Video).map(|m|m.id).collect()))
                         }),
                     revision: request.revision,
                     snapshot: request.snapshot,
@@ -199,6 +318,7 @@ impl PrepareService {
                     needs_full_font,
                     view_reused: reusable.is_some(),
                     settings: request.settings,
+                    hidden: request.hidden,
                 });
                 completed = (cache_completed && request.reuse_view).then(|| prepared.clone());
                 let mut state = worker.0.lock().unwrap();
@@ -287,6 +407,9 @@ mod tests {
         revision: u64,
     ) -> Arc<Prepared> {
         service.submit(PrepareRequest {
+            favorites: None,
+            tree: None,
+            hidden: HiddenMedia::default(),
             revision,
             snapshot: Arc::new(snapshot),
             settings,
@@ -310,6 +433,60 @@ mod tests {
                 "prepare worker did not return"
             );
             thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn navigation_tracks_sort_filter_and_video_boundaries() {
+        let service = PrepareService::new(|| {});
+        let mut data = snapshot();
+        data.files[0].file.kind = MediaKind::Video;
+        data.files[2].file.kind = MediaKind::Video;
+        let mut settings = ViewSettings { descending: true, ..Default::default() };
+        let all = prepare(&service, data.clone(), settings.clone(), None, 1);
+        assert_eq!(all.view.sequence, [3, 2, 1]);
+        let ids = HashSet::from([1,3,2,999]);
+        assert_eq!(all.selected_in_view(&ids).copied().collect::<Vec<_>>(), [3,2,1]);
+        assert_eq!(all.selected_in_view(&(1..=80).collect()).copied().collect::<Vec<_>>(), [3,2,1]);
+        assert_eq!(all.position(3), Some(0));
+        assert_eq!(all.next_video_after(0), Some(1));
+        assert_eq!(all.next_video_after(2), None);
+        assert_eq!(all.previous_video_before(2), Some(3));
+        assert_eq!(all.previous_video_before(0), None);
+        settings.filter = view::MediaFilter::Images;
+        let images = prepare(&service, data, settings, Some(all), 2);
+        assert_eq!(images.selected_in_view(&ids).copied().collect::<Vec<_>>(), [2]);
+        assert_eq!(images.position(2), Some(0));
+        assert_eq!(images.position(1), None);
+        assert_eq!(images.position(-1), None);
+        assert_eq!(images.next_video_after(0), None);
+    }
+
+    #[test]
+    #[ignore = "Release-only lookup comparison on synthetic records"]
+    fn navigation_benchmark() {
+        use std::hint::black_box;
+        let service = PrepareService::new(|| {});
+        let mut data = snapshot();
+        let template = data.files[0].clone();
+        data.files = (1..=100_000).map(|id| {
+            let mut r = template.clone();
+            r.id = id;
+            r.file.path = r.file.parent.join(format!("{id:06}.jpg"));
+            r
+        }).collect();
+        let p = prepare(&service, data, ViewSettings::default(), None, 1);
+        for indexed in [false, true] {
+            let start = Instant::now();
+            for n in 0..10_000 {
+                let pos = 90_000 + n;
+                let id = black_box(p.view.sequence[pos]);
+                let actual = if indexed { p.position(id) } else {
+                    p.view.sequence.iter().position(|&v| v == id)
+                };
+                assert_eq!(black_box(actual), Some(pos));
+            }
+            println!("indexed={indexed}, 10000 queries: {:?}", start.elapsed());
         }
     }
 
@@ -354,6 +531,7 @@ mod tests {
         assert!(second.view_reused);
         assert!(Arc::ptr_eq(&first.view, &second.view));
         assert!(Arc::ptr_eq(&first.lookup, &second.lookup));
+        assert!(Arc::ptr_eq(&first.navigation, &second.navigation));
         assert_eq!(
             *second.view,
             view::build(&changed, &ViewSettings::default())

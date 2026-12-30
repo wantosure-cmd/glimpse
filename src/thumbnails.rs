@@ -22,26 +22,37 @@ pub struct ThumbJob {
     pub region: Option<media_browser::long_png::Region>,
     pub priority: u8,
 }
+pub const IDLE_JPEG: u8 = 5;
+
 impl ThumbJob {
+    fn request_key(&self) -> String {
+        // A cache-only completion must never suppress a later texture request.
+        let key = self.key();
+        if self.priority == IDLE_JPEG { format!("warm:{key}") } else { key }
+    }
+
     pub fn key(&self) -> String {
+        Self::file_key(&self.file, self.bucket, self.region)
+    }
+
+    pub fn file_key(file: &MediaFile, bucket: u32, region: Option<media_browser::long_png::Region>) -> String {
         let mut hash = Sha256::new();
         hash.update(b"thumbnail-v4-scaled-jpeg-fast-png");
-        if self.file.kind == MediaKind::Video {
+        if file.kind == MediaKind::Video {
             hash.update(b"video-v5-bounded-fragmented-preview");
         }
-        if self
-            .file
+        if file
             .path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("apng"))
         {
             hash.update(b"png-animation-metadata-v1");
         }
-        hash.update(path_blob(&self.file.path));
-        hash.update(self.file.fingerprint.bytes.to_le_bytes());
-        hash.update(self.file.fingerprint.modified_ns.to_le_bytes());
-        hash.update(self.bucket.to_le_bytes());
-        if let Some(r) = self.region {
+        hash.update(path_blob(&file.path));
+        hash.update(file.fingerprint.bytes.to_le_bytes());
+        hash.update(file.fingerprint.modified_ns.to_le_bytes());
+        hash.update(bucket.to_le_bytes());
+        if let Some(r) = region {
             hash.update(b"long-png-viewport-v1");
             for n in [r.x, r.y, r.width, r.height] {
                 hash.update(n.to_le_bytes());
@@ -59,8 +70,8 @@ pub struct ThumbMeta {
     pub duration_ms: Option<u64>,
 }
 #[derive(Debug)]
-pub struct ThumbPixels {
-    pub image: image::RgbaImage,
+pub struct ThumbPixels<T = image::RgbaImage> {
+    pub image: T,
     pub meta: ThumbMeta,
     pub cache_hit: bool,
 }
@@ -68,10 +79,44 @@ pub struct ThumbMetadata {
     pub job: ThumbJob,
     pub meta: ThumbMeta,
 }
+// Keep large detail buffers in their original representation. Only small
+// thumbnail conversions can overlap on worker threads (at most 1 MiB each).
+pub enum UploadPixels {
+    Prepared(egui::ColorImage),
+    Raw(image::RgbaImage),
+}
+impl UploadPixels {
+    fn prepare(image: image::RgbaImage) -> Self {
+        if !image.is_empty() && image.as_raw().len() <= 1024 * 1024 {
+            Self::Prepared(display_pixels([image.width() as usize, image.height() as usize], image.as_raw()))
+        } else {
+            Self::Raw(image)
+        }
+    }
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Prepared(image) => std::mem::size_of_val(image.pixels.as_slice()),
+            Self::Raw(image) => image.as_raw().len(),
+        }
+    }
+    pub fn into_color(self) -> egui::ColorImage {
+        match self {
+            Self::Prepared(image) => image,
+            Self::Raw(image) => display_pixels([image.width() as usize, image.height() as usize], image.as_raw()),
+        }
+    }
+}
+impl ThumbPixels {
+    fn prepare(self) -> ThumbPixels<UploadPixels> {
+        ThumbPixels { image: UploadPixels::prepare(self.image), meta: self.meta, cache_hit: self.cache_hit }
+    }
+}
 pub struct ThumbResult {
+    // A cached clear result can fulfill a 64px request.
+    request_key: String,
     pub job: ThumbJob,
     pub key: String,
-    pub result: Result<ThumbPixels, String>,
+    pub result: Result<ThumbPixels<UploadPixels>, String>,
 }
 // Diagnostic array order: cache lookup/preparation,header/probe,FFmpeg process,
 // temporary PNG decode,temporary cleanup,final cache encode/write.
@@ -105,6 +150,9 @@ pub struct ThumbnailStats {
     pub video_fast_header_hits: u64,
     pub full_image_workers: usize,
     pub scaled_jpeg_workers: usize,
+    pub metadata_header_workers: usize,
+    pub metadata_header_jobs: u64,
+    pub geometry_header_reuses: u64,
     pub cache_hits: u64,
     pub decodes: u64,
     pub cache_hit_ms: f64,
@@ -114,6 +162,7 @@ pub struct ThumbnailStats {
     pub discarded_results: u64,
     pub source_decodes: u64,
     pub source_reuses: u64,
+    pub transient_jpeg_previews: u64,
     pub metadata_ready_direct: u64,
 }
 #[derive(Default)]
@@ -121,6 +170,7 @@ struct State {
     stats: ThumbnailStats,
     foreground_active: usize,
     background_active: bool,
+    idle_jpeg_active: bool,
     generation: u64,
     images: VecDeque<ThumbJob>,
     videos: VecDeque<ThumbJob>,
@@ -130,6 +180,8 @@ struct State {
     ready: VecDeque<ThumbResult>,
     blocked: HashSet<MediaId>,
     active: HashMap<MediaId, usize>,
+    // At most256 small records, keyed by path + source version. No pixel data.
+    header_meta: VecDeque<(String, ThumbMeta)>,
     // Reuse bounded decoded pixels between progressive levels. JPEG intermediates
     // are released once the clear thumbnail is produced.
     decoded: VecDeque<(String, Arc<image::RgbaImage>, ThumbMeta)>,
@@ -139,8 +191,29 @@ struct State {
     animation_pressure: bool,
     trim_animation_cache: bool,
     maintenance_started: bool,
+    budget: Option<u64>,
     cache_writes: u64,
+    cache_bytes: u64,
+    // Bounded, versioned ffprobe fallback results. Keep exact seek seconds.
+    video_probes: VecDeque<(String, ThumbMeta, Option<f64>)>,
     stop: bool,
+}
+const CACHE_BUDGET: u64 = 2 * 1024 * 1024 * 1024;
+impl State {
+    fn can_warm(&self) -> bool {
+        self.foreground_active == 0 && !self.background_active && !self.idle_jpeg_active
+            && self.videos.is_empty() && self.ready.is_empty() && !self.animation_pressure
+            && self.cache_bytes < self.budget.unwrap_or(CACHE_BUDGET)
+    }
+
+    fn cache_written(&mut self, bytes: u64) {
+        self.cache_bytes = self.cache_bytes.saturating_add(bytes);
+        self.cache_writes += 1;
+        // Reconcile occasional external changes even if estimates stay low.
+        if self.cache_bytes > self.budget.unwrap_or(CACHE_BUDGET) || self.cache_writes >= 1024 {
+            self.maintenance_pending = true;
+        }
+    }
 }
 pub struct ThumbnailService {
     shared: Arc<(Mutex<State>, Condvar)>,
@@ -148,6 +221,14 @@ pub struct ThumbnailService {
     workers: Vec<thread::JoinHandle<()>>,
 }
 impl ThumbnailService {
+    pub fn set_budget(&self, bytes: u64, reconcile: bool) {
+        let mut state = self.shared.0.lock().unwrap();
+        state.budget = Some(bytes);
+        if reconcile {
+            state.maintenance_pending = true;
+            self.shared.1.notify_all();
+        }
+    }
     pub fn new(cache: PathBuf, wake: impl Fn() + Send + Sync + 'static) -> Self {
         let repeat = std::env::var_os("GLIMPSE_REPEAT_METADATA_READY").as_deref()
             == Some(std::ffi::OsStr::new("1"));
@@ -168,13 +249,19 @@ impl ThumbnailService {
             .map(|n| (n.get() / 4).clamp(2, 4) - 2)
             .unwrap_or(0);
         let lend_video_workers = std::thread::available_parallelism().is_ok_and(|n| n.get() >= 8);
+        // One bounded header lane keeps visible dimensions independent of pixel IO.
+        // Virtual drives receive visible image headers only (priority0/1), no
+        // nearby/background reads; full-image concurrency stays two.
+        let header_workers = 1;
         let lanes = [0u8, 0, 2, 2]
             .into_iter()
-            .chain(std::iter::repeat_n(1, extra_jpeg));
+            .chain(std::iter::repeat_n(1, extra_jpeg))
+            .chain(std::iter::repeat_n(3, header_workers));
         {
             let mut state = shared.0.lock().unwrap();
             state.stats.full_image_workers = 2;
             state.stats.scaled_jpeg_workers = extra_jpeg;
+            state.stats.metadata_header_workers = header_workers;
         }
         for lane in lanes {
             let shared = shared.clone();
@@ -183,7 +270,7 @@ impl ThumbnailService {
             let wake = wake.clone();
             workers.push(thread::spawn(move || {
                 loop {
-                    let job = {
+                    let (job, key) = {
                         let mut state = shared.0.lock().unwrap();
                         loop {
                             if state.stop {
@@ -199,19 +286,25 @@ impl ThumbnailService {
                                 } else {
                                     None
                                 }
+                            } else if lane == 3 {
+                                state.images.iter().position(|job| local_metadata_header_job(job)
+                                    && !state.active.contains_key(&job.id))
+                                    .and_then(|i| state.images.remove(i))
                             } else if lane == 1 {
                                 state
                                     .images
                                     .iter()
                                     .position(|job| {
                                         scaled_jpeg_job(job) && !state.active.contains_key(&job.id)
+                                            && (job.priority != IDLE_JPEG || state.can_warm())
                                     })
                                     .and_then(|i| state.images.remove(i))
                             } else {
                                 state
                                     .images
                                     .iter()
-                                    .position(|job| !state.active.contains_key(&job.id))
+                                    .position(|job| !state.active.contains_key(&job.id)
+                                        && (job.priority != IDLE_JPEG || state.can_warm()))
                                     .and_then(|i| state.images.remove(i))
                                     .or_else(|| {
                                         // Idle image lanes can help a local video-only first screen.
@@ -228,19 +321,22 @@ impl ThumbnailService {
                                 if state.blocked.contains(&job.id) {
                                     continue;
                                 }
-                                state.inflight.insert(job.key());
+                                let key = job.request_key();
+                                state.inflight.insert(key.clone());
+                                if lane == 3 { state.stats.metadata_header_jobs += 1; }
                                 *state.active.entry(job.id).or_default() += 1;
-                                if job.priority < 4 {
+                                if job.priority == IDLE_JPEG {
+                                    state.idle_jpeg_active = true;
+                                } else if job.priority < 4 {
                                     state.foreground_active += 1;
                                 } else {
                                     state.background_active = true;
                                 }
-                                break job;
+                                break (job, key);
                             }
                             state = shared.1.wait(state).unwrap();
                         }
                     };
-                    let key = job.key();
                     let metadata_only = job.bucket == 0;
                     let began = Instant::now();
                     let metadata_sent = std::cell::Cell::new(false);
@@ -267,13 +363,51 @@ impl ThumbnailService {
                     // A warm clear thumbnail can satisfy the initial small-preview
                     // request directly. Keep cancellation tied to that request,
                     // but deliver the real bucket/key so the UI needs one upload.
+                    if job.priority == IDLE_JPEG {
+                        let disk_key = job.key();
+                        let present = cache.join(format!("{disk_key}.json")).is_file()
+                            && cache.join(format!("{disk_key}.png")).is_file();
+                        let wrote = !present && decode_and_store(
+                            &job, &cache, &shared, &|_| {}, |_, _| false,
+                        ).is_ok();
+                        let mut state = shared.0.lock().unwrap();
+                        state.idle_jpeg_active = false;
+                        state.inflight.remove(&key);
+                        if let Some(count) = state.active.get_mut(&job.id) {
+                            *count -= 1;
+                            if *count == 0 {
+                                state.active.remove(&job.id);
+                            }
+                        }
+                        if state.generation == job.generation && state.wanted.contains(&key)
+                            && !state.blocked.contains(&job.id) {
+                            state.delivered.insert(key);
+                        }
+                        if wrote && !state.maintenance_started {
+                            state.maintenance_pending = true;
+                            state.maintenance_started = true;
+                        }
+                        drop(state);
+                        shared.1.notify_all();
+                        continue;
+                    }
+                    let mut published = false;
                     let (delivery_job, result) = if let Some((clear, pixels)) =
                         cached_clear_preview(&job, &cache)
                     {
                         notify_meta(pixels.meta.clone());
                         (clear, Ok(pixels))
                     } else {
-                        let result = decode_job_with_metadata(&job, &cache, &shared, &notify_meta);
+                        let result = decode_and_store(&job, &cache, &shared, &notify_meta, |image,meta| {
+                            // Transfer ownership directly through send_ready below. This
+                            // path still waits for capacity and discards stale jobs, but
+                            // never clones a local list preview or spills it to disk.
+                            if transient_list_jpeg(&job) {
+                                return true;
+                            }
+                            published = publish_preview(&job, &key, image, meta, &shared, &*wake);
+                            published
+                        });
                         (job.clone(), result)
                     };
                     let deliver = {
@@ -291,18 +425,11 @@ impl ThumbnailService {
                                 }
                             }
                         }
-                        if result
-                            .as_ref()
-                            .is_ok_and(|p| !metadata_only && !p.cache_hit)
-                        {
-                            state.cache_writes += 1;
-                        }
                         if !metadata_only
                             && result.is_ok()
-                            && (!state.maintenance_started || state.cache_writes >= 30)
+                            && !state.maintenance_started
                         {
                             state.maintenance_started = true;
-                            state.cache_writes = 0;
                             state.maintenance_pending = true;
                         }
                         if job.priority < 4 {
@@ -324,10 +451,10 @@ impl ThumbnailService {
                                 .as_ref()
                                 .err()
                                 .is_some_and(|e| e == "background-preempted");
-                        if valid {
+                        if valid && !published {
                             state.delivered.insert(key.clone());
                         }
-                        valid
+                        valid && !published
                     };
                     wake();
                     shared.1.notify_all();
@@ -345,9 +472,10 @@ impl ThumbnailService {
                         }
                         let delivery_key = delivery_job.key();
                         let event = ThumbResult {
+                            request_key: key,
                             job: delivery_job,
                             key: delivery_key,
-                            result,
+                            result: result.map(ThumbPixels::prepare),
                         };
                         if !send_ready(&shared, event, &*wake) {
                             return;
@@ -393,14 +521,23 @@ impl ThumbnailService {
                     drop(retired);
                     continue;
                 }
+                let budget = state.budget.unwrap_or(CACHE_BUDGET);
                 state.maintenance_pending = false;
+                // Writes racing the scan are retained, at worst counted twice.
+                state.cache_bytes = 0;
+                state.cache_writes = 0;
                 drop(state);
                 let began = Instant::now();
-                let _ = prune_cache_cancelled(&cache, 2 * 1024 * 1024 * 1024, &|| {
-                    maintenance_state.0.lock().unwrap().stop
+                let remaining = prune_cache_cancelled(&cache, budget, &|| {
+                    let s = maintenance_state.0.lock().unwrap();
+                    s.stop || s.budget.unwrap_or(CACHE_BUDGET) != budget
                 });
                 {
                     let mut state = maintenance_state.0.lock().unwrap();
+                    state.cache_bytes = state.cache_bytes.saturating_add(remaining.unwrap_or(budget));
+                    if state.cache_writes > 0 && state.cache_bytes > budget {
+                        state.maintenance_pending = true;
+                    }
                     state.stats.maintenance_runs += 1;
                     state.stats.maintenance_ms += began.elapsed().as_secs_f64() * 1000.;
                 }
@@ -428,34 +565,38 @@ impl ThumbnailService {
     pub fn set_requests(&self, generation: u64, mut jobs: Vec<ThumbJob>) {
         jobs.sort_by_key(|j| j.priority);
         jobs.truncate(256);
+        let keyed: Vec<_> = jobs.into_iter().map(|job| (job.request_key(), job)).collect();
         let mut state = self.shared.0.lock().unwrap();
+        if keyed.is_empty() && state.generation == generation && state.wanted.is_empty()
+            && state.ready.is_empty() && state.images.is_empty() && state.videos.is_empty()
+            && state.delivered.is_empty()
+        {
+            return;
+        }
         if state.generation != generation {
             state.generation = generation;
             state.delivered.clear();
             state.decoded.clear();
             state.decoded_bytes = 0;
             state.jpeg_sources.clear();
+            state.header_meta.clear();
         }
-        jobs.retain(|job| !state.blocked.contains(&job.id));
         state.images.clear();
         state.videos.clear();
-        state.wanted = jobs.iter().map(ThumbJob::key).collect();
-        let wanted = state.wanted.clone();
-        state.delivered.retain(|k| wanted.contains(k));
-        let mut queued = HashSet::new();
-        for job in jobs {
-            let key = job.key();
-            if state.inflight.contains(&key)
-                || state.delivered.contains(&key)
-                || !queued.insert(key)
-            {
-                continue;
-            }
+        let mut wanted = std::mem::take(&mut state.wanted);
+        wanted.clear();
+        for (key, job) in keyed {
+            if state.blocked.contains(&job.id) { continue; }
+            let skip = state.inflight.contains(&key) || state.delivered.contains(&key);
+            if !wanted.insert(key) || skip { continue; }
             match job.file.kind {
                 MediaKind::Image => state.images.push_back(job),
                 MediaKind::Video => state.videos.push_back(job),
             }
         }
+        state.delivered.retain(|k| wanted.contains(k));
+        state.ready.retain(|e| e.job.generation == generation && wanted.contains(&e.request_key));
+        state.wanted = wanted;
         drop(state);
         self.shared.1.notify_all();
     }
@@ -466,6 +607,7 @@ impl ThumbnailService {
         state.decoded.clear();
         state.decoded_bytes = 0;
         state.jpeg_sources.clear();
+        state.ready.retain(|e| !ids.contains(&e.job.id));
         state.images.retain(|job| !ids.contains(&job.id));
         state.videos.retain(|job| !ids.contains(&job.id));
         drop(state);
@@ -523,7 +665,7 @@ impl ThumbnailService {
                 && event.job.bucket > 0
                 && visible(event.job.id)
                 && event.result.as_ref().is_ok_and(|pixels| {
-                    !pixels.image.is_empty() && pixels.image.as_raw().len() <= max_bytes
+                    (1..=max_bytes).contains(&pixels.image.bytes())
                 })
         })?;
         let event = state.ready.remove(index);
@@ -533,19 +675,47 @@ impl ThumbnailService {
     }
 }
 
+fn ready_fits(queue: &VecDeque<ThumbResult>, event: &ThumbResult, limit: usize) -> bool {
+    if queue.len() >= 8 { return false; }
+    let bytes = |e: &ThumbResult| e.result.as_ref().map_or(0, |p| p.image.bytes());
+    let incoming = bytes(event);
+    if incoming == 0 { return true; }
+    let used = queue.iter().map(bytes).sum::<usize>();
+    used == 0 || incoming <= limit.saturating_sub(used)
+}
+
+// Publish the tiny progressive image after fingerprint validation. Keep the
+// decode worker and in-flight key until persistence completes. If the bounded
+// queue is full, use the usual delivery path after the write.
+fn publish_preview(job: &ThumbJob, key: &str, image: &image::RgbaImage, meta: &ThumbMeta,
+    shared: &Arc<(Mutex<State>, Condvar)>, wake: &dyn Fn()) -> bool {
+    let event = ThumbResult {
+        request_key: key.to_owned(), key: key.to_owned(), job: job.clone(),
+        result: Ok(ThumbPixels {image:image.clone(), meta:meta.clone(), cache_hit:false}.prepare()),
+    };
+    let mut state = shared.0.lock().unwrap();
+    if state.stop || job.generation != state.generation || state.blocked.contains(&job.id)
+        || !state.wanted.contains(key) || !ready_fits(&state.ready, &event, 64 * 1024 * 1024) {
+        return false;
+    }
+    state.delivered.insert(key.to_owned());
+    state.ready.push_back(event);
+    drop(state);
+    wake();
+    true
+}
+
 fn send_ready(shared: &Arc<(Mutex<State>, Condvar)>, event: ThumbResult, wake: &dyn Fn()) -> bool {
     let mut state = shared.0.lock().unwrap();
-    // Keep exactly the previous channel's eight queued results. Pixels and
-    // file decoding stay on workers; the UI uses bounded time/byte/count draining.
-    while !state.stop && state.ready.len() >= 8 {
-        state = shared
-            .1
-            .wait_timeout(state, Duration::from_millis(2))
-            .unwrap()
-            .0;
-    }
-    if state.stop {
-        return false;
+    loop {
+        if state.stop { return false; }
+        if event.job.generation != state.generation || state.blocked.contains(&event.job.id)
+            || !state.wanted.contains(&event.request_key)
+        {
+            return true; // Discard stale pixels without terminating the worker.
+        }
+        if ready_fits(&state.ready, &event, 64 * 1024 * 1024) { break; }
+        state = shared.1.wait(state).unwrap();
     }
     state.ready.push_back(event);
     drop(state);
@@ -597,28 +767,56 @@ fn decode_job(
 ) -> Result<ThumbPixels, String> {
     decode_job_with_metadata(job, cache, state, &|_| {})
 }
+#[cfg(test)]
 fn decode_job_with_metadata(
     job: &ThumbJob,
     cache: &Path,
     state: &Arc<(Mutex<State>, Condvar)>,
     notify: &dyn Fn(ThumbMeta),
 ) -> Result<ThumbPixels, String> {
+    decode_and_store(job, cache, state, notify, |_,_| false)
+}
+
+fn transient_list_jpeg(job: &ThumbJob) -> bool {
+    job.file.kind == MediaKind::Image && job.bucket == 64
+        && matches!(job.priority, 1 | 3)
+        && (65..=1024).contains(&job.decode_bucket)
+        && job.region.is_none() && scaled_jpeg_job(job)
+        && !media_browser::media_path::virtual_hint(&job.file.path)
+}
+
+fn decode_and_store(
+    job: &ThumbJob,
+    cache: &Path,
+    state: &Arc<(Mutex<State>, Condvar)>,
+    notify: &dyn Fn(ThumbMeta),
+    preview: impl FnOnce(&image::RgbaImage, &ThumbMeta) -> bool,
+) -> Result<ThumbPixels, String> {
     let video_timing = job.bucket > 0 && job.file.kind == MediaKind::Video && video_phase_enabled();
     let prepare_began = video_phase_began(video_timing);
     if fingerprint(&job.file.path)? != job.file.fingerprint {
         return Err(media_browser::ui_text!(msg_43aa5799789d).into());
     }
-    std::fs::create_dir_all(cache).map_err(|e| e.to_string())?;
+    // Video extraction uses temporary files. Still-image reads and metadata
+    // probes need no directory mutation, including on cache hits.
+    if job.file.kind == MediaKind::Video {
+        std::fs::create_dir_all(cache).map_err(|e| e.to_string())?;
+    }
     let key = job.key();
     if job.bucket == 0 {
         let meta = match job.file.kind {
             MediaKind::Image => probe_still_meta(&job.file.path)?,
-            MediaKind::Video => decode_video(&job.file.path, 0, cache, &key, state, notify)?.1,
+            MediaKind::Video => decode_video(job, 0, cache, &key, state, notify)?.1,
         };
         if fingerprint(&job.file.path)? != job.file.fingerprint {
             return Err(media_browser::ui_text!(msg_43aa5799789d).into());
         }
         notify(meta.clone());
+        {
+            let mut lock = state.0.lock().unwrap();
+            if lock.header_meta.len() >= 256 { lock.header_meta.pop_front(); }
+            lock.header_meta.push_back((key, meta.clone()));
+        }
         return Ok(ThumbPixels {
             image: image::RgbaImage::new(0, 0),
             meta,
@@ -627,21 +825,42 @@ fn decode_job_with_metadata(
     }
     let image_path = cache.join(format!("{key}.png"));
     let meta_path = cache.join(format!("{key}.json"));
-    if let Ok(bytes) = std::fs::read(&meta_path) {
-        if let Ok(meta) = serde_json::from_slice::<ThumbMeta>(&bytes) {
-            if meta.width > 0 && meta.height > 0 {
-                notify(meta);
+    if let Some(pixels) = load_cached_thumbnail(job, &image_path, &meta_path, notify)? {
+        return Ok(pixels);
+    }
+    // On a small video cover miss, reuse a versioned list cover before
+    // starting a decoder. Keep only a small texture, without another disk copy.
+    if job.file.kind == MediaKind::Video && job.bucket == 256 && job.region.is_none() {
+        let mut larger = job.clone();
+        for bucket in [512, 1024] {
+            larger.bucket = bucket;
+            larger.decode_bucket = bucket;
+            let key = larger.key();
+            if let Some(mut hit) = load_cached_thumbnail(&larger,
+                &cache.join(format!("{key}.png")), &cache.join(format!("{key}.json")), notify)? {
+                if hit.image.width().max(hit.image.height()) > job.bucket {
+                    hit.image = fit_preview(&hit.image, job.bucket);
+                }
+                return Ok(hit);
             }
         }
-    } else if job.file.kind == MediaKind::Image {
-        if let Ok(meta) = probe_still_meta(&job.file.path) {
+    }
+    if job.file.kind == MediaKind::Image {
+        let mut geometry = job.clone();
+        geometry.bucket = 0;
+        geometry.region = None;
+        let geometry_key = geometry.key();
+        let known = {
+            let mut lock = state.0.lock().unwrap();
+            let known = lock.header_meta.iter().find(|(key, _)| key == &geometry_key).map(|(_, meta)| meta.clone());
+            if known.is_some() { lock.stats.geometry_header_reuses += 1; }
+            known
+        };
+        if let Ok(meta) = known.map(Ok).unwrap_or_else(|| probe_still_meta(&job.file.path)) {
             if fingerprint(&job.file.path)? == job.file.fingerprint {
                 notify(meta);
             }
         }
-    }
-    if let Some(pixels) = load_cached_thumbnail(job, cache)? {
-        return Ok(pixels);
     }
     record_video_phase(state, 0, prepare_began);
     let (image, meta) = match job.file.kind {
@@ -663,7 +882,7 @@ fn decode_job_with_metadata(
             (image, meta)
         }
         MediaKind::Video => decode_video(
-            &job.file.path,
+            job,
             job.bucket.max(256),
             cache,
             &key,
@@ -675,35 +894,94 @@ fn decode_job_with_metadata(
     if fingerprint(&job.file.path)? != job.file.fingerprint {
         return Err(media_browser::ui_text!(msg_43aa5799789d).into());
     }
+    if job.priority == IDLE_JPEG {
+        let lock = state.0.lock().unwrap();
+        if lock.stop || lock.generation != job.generation || lock.blocked.contains(&job.id)
+            || !lock.wanted.contains(&job.request_key()) {
+            return Err("background-preempted".into());
+        }
+    }
+    if job.bucket == 64 && job.file.kind == MediaKind::Image {
+        // The caller accepts delivery via the bounded queue or a direct
+        // handoff. Standalone calls without a consumer still persist the result.
+        if preview(&image, &meta) && transient_list_jpeg(job) {
+            state.0.lock().unwrap().stats.transient_jpeg_previews += 1;
+            return Ok(ThumbPixels { image, meta, cache_hit: false });
+        }
+    }
+    if job.file.kind == MediaKind::Image {
+        std::fs::create_dir_all(cache).map_err(|e| e.to_string())?;
+    }
     let temporary = cache.join(format!("{key}.image.tmp"));
     let output = std::fs::File::create(&temporary).map_err(|e| e.to_string())?;
-    image::codecs::png::PngEncoder::new_with_quality(
-        output,
-        image::codecs::png::CompressionType::Fast,
-        image::codecs::png::FilterType::Sub,
-    )
-    .write_image(
-        image.as_raw(),
-        image.width(),
-        image.height(),
-        image::ExtendedColorType::Rgba8,
-    )
-    .map_err(|e| e.to_string())?;
+    {
+        use std::io::Write;
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &output);
+        encode_thumbnail(&mut writer, &image).map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+    }
+    let written = output.metadata().map(|m| m.len()).unwrap_or(CACHE_BUDGET + 1);
+    drop(output);
     replace_cache_file(&temporary, &image_path)?;
+    state.0.lock().unwrap().cache_written(written);
+    state.1.notify_all();
     let temporary = cache.join(format!("{key}.meta.tmp"));
     std::fs::write(&temporary, serde_json::to_vec(&meta).unwrap()).map_err(|e| e.to_string())?;
     replace_cache_file(&temporary, &meta_path)?;
     record_video_phase(state, 5, cache_write_began);
-    Ok(ThumbPixels {
-        image,
-        meta,
-        cache_hit: false,
-    })
+    Ok(ThumbPixels { image, meta, cache_hit: false })
 }
-fn load_cached_thumbnail(job: &ThumbJob, cache: &Path) -> Result<Option<ThumbPixels>, String> {
-    let key = job.key();
-    let image_path = cache.join(format!("{key}.png"));
-    let meta_path = cache.join(format!("{key}.json"));
+
+// Combining four channels in one reduction lets LLVM check multiple
+// alpha bytes at once without assuming that JPEG/cache pixels are opaque.
+fn fully_opaque(rgba: &[u8]) -> bool {
+    let (pixels, tail) = rgba.as_chunks::<4>();
+    tail.is_empty() && pixels.iter().fold(u32::MAX, |bits, &p| bits & u32::from_le_bytes(p)) >> 24 == 255
+}
+
+pub(crate) fn display_pixels(size: [usize; 2], rgba: &[u8]) -> egui::ColorImage {
+    if fully_opaque(rgba) {
+        egui::ColorImage::from_rgba_premultiplied(size, rgba)
+    } else {
+        egui::ColorImage::from_rgba_unmultiplied(size, rgba)
+    }
+}
+
+fn packed_rgb(rgba: &[u8]) -> Vec<u8> {
+    rgba.as_chunks::<4>().0.iter().map(|&[r, g, b, _]| [r, g, b])
+        .collect::<Vec<_>>().into_flattened()
+}
+
+fn preview_rgba(image: image::DynamicImage) -> image::RgbaImage {
+    match image {
+        image::DynamicImage::ImageRgb8(rgb) => {
+            let (w, h) = rgb.dimensions();
+            let data = rgb.as_raw().as_chunks::<3>().0.iter().map(|&[r, g, b]| [r, g, b, 255])
+                .collect::<Vec<_>>().into_flattened();
+            image::RgbaImage::from_raw(w, h, data).expect("RGB image dimensions")
+        }
+        other => other.into_rgba8(),
+    }
+}
+
+pub(crate) fn encode_thumbnail(out: impl std::io::Write, image: &image::RgbaImage) -> image::ImageResult<()> {
+    use image::codecs::png::FilterType;
+    let rgb;
+    let (pixels, color, filter) = if fully_opaque(image.as_raw()) {
+        rgb = packed_rgb(image.as_raw());
+        (&rgb, image::ExtendedColorType::Rgb8, FilterType::Up)
+    } else {
+        (image.as_raw(), image::ExtendedColorType::Rgba8, FilterType::Sub)
+    };
+    image::codecs::png::PngEncoder::new_with_quality(
+        out,
+        image::codecs::png::CompressionType::Fast,
+        filter,
+    ).write_image(pixels, image.width(), image.height(), color)
+}
+fn load_cached_thumbnail(
+    job: &ThumbJob, image_path: &Path, meta_path: &Path, notify: &dyn Fn(ThumbMeta),
+) -> Result<Option<ThumbPixels>, String> {
     let Ok(bytes) = std::fs::read(&meta_path) else {
         return Ok(None);
     };
@@ -713,7 +991,8 @@ fn load_cached_thumbnail(job: &ThumbJob, cache: &Path) -> Result<Option<ThumbPix
     if meta.width == 0 || meta.height == 0 {
         return Ok(None);
     }
-    let Ok(image) = image::open(&image_path) else {
+    notify(meta.clone());
+    let Ok(image) = image::open(image_path) else {
         return Ok(None);
     };
     if fingerprint(&job.file.path)? != job.file.fingerprint {
@@ -723,7 +1002,7 @@ fn load_cached_thumbnail(job: &ThumbJob, cache: &Path) -> Result<Option<ThumbPix
         let _ = file.set_modified(std::time::SystemTime::now());
     }
     Ok(Some(ThumbPixels {
-        image: image.into_rgba8(),
+        image: preview_rgba(image),
         meta,
         cache_hit: true,
     }))
@@ -738,7 +1017,9 @@ fn cached_clear_preview(job: &ThumbJob, cache: &Path) -> Option<(ThumbJob, Thumb
     }
     let mut clear = job.clone();
     clear.bucket = clear.decode_bucket;
-    let pixels = load_cached_thumbnail(&clear, cache).ok()??;
+    let key = clear.key();
+    let pixels = load_cached_thumbnail(&clear, &cache.join(format!("{key}.png")),
+        &cache.join(format!("{key}.json")), &|_| {}).ok()??;
     Some((clear, pixels))
 }
 
@@ -814,6 +1095,131 @@ pub fn probe_still_meta(path: &Path) -> Result<ThumbMeta, String> {
     })
 }
 
+// Precompute horizontal box boundaries once. Use the same f32 coordinates
+// and half-up per-channel rounding as image::imageops::thumbnail.
+fn reduce_rgba(src: &image::RgbaImage, width: u32, height: u32) -> image::RgbaImage {
+    let (sw, sh) = src.dimensions();
+    if width == 0 || height == 0 || width > sw || height > sh || width > 1024 {
+        return image::imageops::thumbnail(src, width, height);
+    }
+    let span = |index: u32, len: u32, target: u32| {
+        let step = len as f32 / target as f32;
+        let x = index as f32 * step;
+        let left = (x.ceil() as u32).min(len - 1);
+        let right = ((x + step).ceil() as u32).min(len);
+        (left as usize, right as usize)
+    };
+    // Exact 2:1 reduction has no fractional spans. Average all four
+    // samples together so rounding is identical to the area filter.
+    if sw == width * 2 && sh <= (1 << 24) && sh == height * 2 {
+        let mut out = image::RgbaImage::new(width, height);
+        let stride = sw as usize * 4;
+        for (rows, output) in src.as_raw().chunks_exact(stride * 2)
+            .zip(out.as_mut().chunks_exact_mut(stride / 2))
+        {
+            let (a, b) = rows.split_at(stride);
+            for ((p, q), d) in a.chunks_exact(8).zip(b.chunks_exact(8))
+                .zip(output.chunks_exact_mut(4))
+            {
+                for c in 0..4 {
+                    let sum = p[c] as u16 + p[c + 4] as u16
+                        + q[c] as u16 + q[c + 4] as u16;
+                    d[c] = ((sum + 2) >> 2) as u8;
+                }
+            }
+        }
+        return out;
+    }
+    let columns: Vec<_> = (0..width).map(|x| span(x, sw, width)).collect();
+    let mut out = image::RgbaImage::new(width, height);
+    // Large reductions for small previews. Accumulate two channels per
+    // word. Each 16-bit lane holds at most 256 * 255 + 128 = 65408,
+    // including half-up rounding, so carries cannot reach its neighbor.
+    if sw / width >= 8 && sh / height >= 8 && sw.div_ceil(width) <= 16 && sh.div_ceil(height) <= 16 {
+        let stride = sw as usize * 4;
+        for (y, row) in out.as_mut().chunks_exact_mut(width as usize * 4).enumerate() {
+            let (top, bottom) = span(y as u32, sh, height);
+            for (&(left, right), dst) in columns.iter().zip(row.chunks_exact_mut(4)) {
+                let n = (bottom - top) * (right - left);
+                if !(1..=256).contains(&n) {
+                    return image::imageops::thumbnail(src, width, height);
+                }
+                let n = n as u32;
+                let init = (n / 2) * 0x0001_0001;
+                let (mut rb, mut ga) = (init, init);
+                for sy in top..bottom {
+                    let base = sy * stride;
+                    for &px in src.as_raw()[base + left * 4..base + right * 4].as_chunks::<4>().0 {
+                        let p = u32::from_le_bytes(px);
+                        rb += p & 0x00ff_00ff;
+                        ga += (p >> 8) & 0x00ff_00ff;
+                    }
+                }
+                dst[0] = ((rb & 65535) / n) as u8;
+                dst[1] = ((ga & 65535) / n) as u8;
+                dst[2] = ((rb >> 16) / n) as u8;
+                dst[3] = ((ga >> 16) / n) as u8;
+            }
+        }
+        return out;
+    }
+    let stride = sw as usize * 4;
+    for (y, row) in out.as_mut().chunks_exact_mut(width as usize * 4).enumerate() {
+        let (top, bottom) = span(y as u32, sh, height);
+        for (&(left, right), dst) in columns.iter().zip(row.chunks_exact_mut(4)) {
+            let n = (bottom - top) * (right - left);
+            if n == 0 || n > (u32::MAX / 256) as usize {
+                return image::imageops::thumbnail(src, width, height);
+            }
+            let start = top * stride + left * 4;
+            if n == 1 {
+                dst.copy_from_slice(&src.as_raw()[start..start + 4]);
+                continue;
+            }
+            // One or two samples on each axis, with at least two in total.
+            if right - left <= 2 && bottom - top <= 2 {
+                let src = src.as_raw();
+                let end = start + (right - left - 1) * 4 + (bottom - top - 1) * stride;
+                if n == 2 {
+                    for c in 0..4 {
+                        dst[c] = ((src[start + c] as u16 + src[end + c] as u16 + 1) >> 1) as u8;
+                    }
+                } else {
+                    for c in 0..4 {
+                        let sum = src[start + c] as u16 + src[end + c] as u16
+                            + src[start + 4 + c] as u16 + src[start + stride + c] as u16;
+                        dst[c] = ((sum + 2) >> 2) as u8;
+                    }
+                }
+                continue;
+            }
+            let n = n as u32;
+            let mut sum = [n / 2; 4];
+            for sy in top..bottom {
+                let base = sy * stride;
+                for px in src.as_raw()[base + left * 4..base + right * 4].chunks_exact(4) {
+                    for c in 0..4 {
+                        sum[c] += u32::from(px[c]);
+                    }
+                }
+            }
+            for c in 0..4 {
+                dst[c] = (sum[c] / n) as u8;
+            }
+        }
+    }
+    out
+}
+
+fn fit_preview(pixels: &image::RgbaImage, bucket: u32) -> image::RgbaImage {
+    let scale = f64::from(bucket) / f64::from(pixels.width().max(pixels.height()));
+    reduce_rgba(
+        pixels,
+        (f64::from(pixels.width()) * scale).round().max(1.) as u32,
+        (f64::from(pixels.height()) * scale).round().max(1.) as u32,
+    )
+}
+
 fn decode_preview_cached(
     job: &ThumbJob,
     shared: &Arc<(Mutex<State>, Condvar)>,
@@ -854,6 +1260,20 @@ fn decode_preview_cached(
     let mut identity = job.clone();
     identity.bucket = 0;
     let identity = identity.key();
+    // A reduced intermediate is exact for only one bucket. Never use it as
+    // the source for a different size or for a full-resolution detail view.
+    if job.bucket > 64 {
+        let exact = format!("{identity}:{}", job.bucket);
+        let mut state = shared.0.lock().unwrap();
+        if let Some(i) = state.decoded.iter().position(|(k, _, _)| k == &exact) {
+            let (_, image, meta) = state.decoded.remove(i).unwrap();
+            state.decoded_bytes -= image.as_raw().len();
+            state.jpeg_sources.remove(&exact);
+            state.stats.source_reuses += 1;
+            drop(state);
+            return Ok((Arc::unwrap_or_clone(image), meta));
+        }
+    }
     let cached = {
         let mut state = shared.0.lock().unwrap();
         state
@@ -894,7 +1314,18 @@ fn decode_preview_cached(
             };
             (pixels, meta)
         };
-        let bytes = pixels.as_raw().len();
+        // Generate both sizes from the original pixels using the same kernel.
+        // Keep the small clear result instead of pinning a multi-megabyte source.
+        let compact = job.bucket == 64 && (65..=1024).contains(&job.decode_bucket)
+            && (pixels.as_raw().len() > 1024 * 1024
+                || (jpeg && transient_list_jpeg(job) && pixels.as_raw().len() > 256 * 1024))
+            && pixels.width().max(pixels.height()) > job.decode_bucket;
+        let (cache_key, retained) = if compact {
+            (format!("{identity}:{}", job.decode_bucket), Arc::new(fit_preview(&pixels, job.decode_bucket)))
+        } else {
+            (identity.clone(), pixels.clone())
+        };
+        let bytes = retained.as_raw().len();
         let mut state = shared.0.lock().unwrap();
         state.stats.source_decodes += 1;
         let budget: usize = if state.animation_pressure {
@@ -905,13 +1336,13 @@ fn decode_preview_cached(
         if let Some(index) = state
             .decoded
             .iter()
-            .position(|(key, _, _)| key == &identity)
+            .position(|(key, _, _)| key == &cache_key)
         {
             let (_, old, _) = state.decoded.remove(index).unwrap();
             state.decoded_bytes -= old.as_raw().len();
-            state.jpeg_sources.remove(&identity);
+            state.jpeg_sources.remove(&cache_key);
         }
-        let bridge = !jpeg
+        let bridge = (!jpeg && (job.bucket == 64 || bytes <= 1024 * 1024))
             || (job.bucket == 64
                 && job.decode_bucket > 64
                 && pixels.width().max(pixels.height()) >= job.decode_bucket);
@@ -953,24 +1384,19 @@ fn decode_preview_cached(
                 }
             }
             if jpeg {
-                state.jpeg_sources.insert(identity.clone());
+                state.jpeg_sources.insert(cache_key.clone());
             }
             state.decoded_bytes += bytes;
             state
                 .decoded
-                .push_back((identity.clone(), pixels.clone(), meta.clone()));
+                .push_back((cache_key, retained, meta.clone()));
         }
         (pixels, meta)
     };
     let image = if job.bucket > 0 && pixels.width().max(pixels.height()) > job.bucket {
-        let scale = f64::from(job.bucket) / f64::from(pixels.width().max(pixels.height()));
-        image::imageops::thumbnail(
-            pixels.as_ref(),
-            (f64::from(pixels.width()) * scale).round().max(1.) as u32,
-            (f64::from(pixels.height()) * scale).round().max(1.) as u32,
-        )
+        fit_preview(&pixels, job.bucket)
     } else {
-        pixels.as_ref().clone()
+        Arc::unwrap_or_clone(pixels)
     };
     // JPEG intermediates exist only to bridge soft -> clear. Once the clear
     // thumbnail is ready its GPU/disk copies cover revisits; retaining a whole
@@ -1042,7 +1468,7 @@ fn decode_preview(path: &Path, bucket: u32) -> Result<(image::RgbaImage, ThumbMe
                     | image::metadata::Orientation::Rotate90FlipH
                     | image::metadata::Orientation::Rotate270FlipH
             );
-            let mut image = image.into_rgba8();
+            let mut image = preview_rgba(image);
             if let Some(profile) = decoder.icc_profile() {
                 if let Err(e) = media_browser::color::icc_to_srgb(&mut image, &profile) {
                     eprintln!("JPEG color profile: {e}");
@@ -1069,27 +1495,83 @@ fn decode_preview(path: &Path, bucket: u32) -> Result<(image::RgbaImage, ThumbMe
     Ok((image, meta))
 }
 
+/// Windows publishes both PNG and DIBV5. Check the actual allocation and DIB
+/// field widths before decoding, without imposing the viewport's pixel cap.
+#[derive(Clone, Copy)]
+pub(crate) struct ClipboardBudget(u64);
+impl ClipboardBudget {
+    fn available() -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+            let mut s = MEMORYSTATUSEX {
+                dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+                ..Default::default()
+            };
+            unsafe { GlobalMemoryStatusEx(&mut s) }.map_err(|e| e.to_string())?;
+            Ok(Self(s.ullAvailPageFile.min(s.ullAvailVirtual)))
+        }
+        #[cfg(not(windows))]
+        { Ok(Self(isize::MAX as u64)) }
+    }
+    pub(crate) fn check(self, w: u32, h: u32, decoded: u64) -> Result<(), String> {
+        let bytes = (w as u64).checked_mul(h as u64).and_then(|n|n.checked_mul(4))
+            .ok_or_else(|| media_browser::ui_text!(copy_big).to_owned())?;
+        // The image, encoded PNG and Windows clipboard allocation can coexist.
+        if bytes == 0 || bytes > isize::MAX as u64
+            || (cfg!(windows) && bytes > u32::MAX as u64)
+            || bytes.saturating_mul(3).max(decoded.saturating_add(bytes)) > self.0
+        {
+            return Err(media_browser::ui_text!(copy_big).into());
+        }
+        Ok(())
+    }
+}
+#[test]
+fn clipboard_budget_checks_bytes_not_thumbnail_dimensions() {
+    let budget = ClipboardBudget(1 << 30);
+    assert!(budget.check(8000, 6000, 144_000_000).is_ok());
+    assert!(budget.check(20000, 3400, 272_000_000).is_ok());
+    assert!(budget.check(u32::MAX, u32::MAX, u64::MAX).is_err());
+    assert!(ClipboardBudget(4096).check(8000, 6000, 144_000_000).is_err());
+}
+pub(crate) fn decode_clipboard_image(path: &Path) -> Result<image::RgbaImage, String> {
+    decode_image(path, Some(ClipboardBudget::available()?))
+}
 pub fn decode_still(path: &Path) -> Result<image::RgbaImage, String> {
+    decode_image(path, None)
+}
+fn decode_image(path: &Path, clipboard: Option<ClipboardBudget>) -> Result<image::RgbaImage, String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     if matches!(ext.as_str(), "heic" | "heif") {
-        return crate::heif::Heif::new()?.decode(path);
+        let heif = crate::heif::Heif::new()?;
+        return match clipboard {
+            Some(budget) => heif.decode_for_copy(path, budget),
+            None => heif.decode(path),
+        };
     }
     let mut reader = image::ImageReader::open(path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
         .map_err(|e| e.to_string())?;
     let mut limits = image::Limits::default();
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    limits.max_image_width = Some(16384);
-    limits.max_image_height = Some(16384);
+    if let Some(budget) = clipboard {
+        limits.max_alloc = Some(budget.0);
+    } else {
+        limits.max_alloc = Some(256 * 1024 * 1024);
+        limits.max_image_width = Some(16384);
+        limits.max_image_height = Some(16384);
+    }
     reader.limits(limits);
     let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
     let (w, h) = decoder.dimensions();
-    if u64::from(w) * u64::from(h) > 64_000_000 {
+    if let Some(budget) = clipboard {
+        budget.check(w, h, decoder.total_bytes())?;
+    } else if u64::from(w) * u64::from(h) > 64_000_000 {
         return Err(media_browser::ui_text!(msg_fd7dc885475f).into());
     }
     let orientation = decoder.orientation().map_err(|e| e.to_string())?;
@@ -1104,7 +1586,7 @@ pub fn decode_still(path: &Path) -> Result<image::RgbaImage, String> {
     }
     Ok(image)
 }
-fn hidden_command(exe: PathBuf) -> Command {
+pub(crate) fn hidden_command(exe: PathBuf) -> Command {
     let mut cmd = Command::new(exe);
     #[cfg(windows)]
     {
@@ -1172,7 +1654,7 @@ fn run_process(
     }
 }
 fn decode_video(
-    path: &Path,
+    job: &ThumbJob,
     bucket: u32,
     cache: &Path,
     key: &str,
@@ -1181,7 +1663,10 @@ fn decode_video(
 ) -> Result<(image::RgbaImage, ThumbMeta), String> {
     let legacy = std::env::var_os("GLIMPSE_LEGACY_SQUARE_PIXEL_HEADER").as_deref()
         == Some(std::ffi::OsStr::new("1"));
-    decode_video_with_header_policy(path, bucket, cache, key, state, notify, !legacy)
+    let mut geometry = job.clone();
+    geometry.bucket = 0;
+    geometry.region = None;
+    decode_video_with_header_policy(&job.file.path, bucket, cache, key, state, notify, !legacy, Some(geometry.key()))
 }
 fn decode_video_with_header_policy(
     path: &Path,
@@ -1191,6 +1676,7 @@ fn decode_video_with_header_policy(
     state: &Arc<(Mutex<State>, Condvar)>,
     notify: &dyn Fn(ThumbMeta),
     allow_non_square: bool,
+    version: Option<String>,
 ) -> Result<(image::RgbaImage, ThumbMeta), String> {
     let timing = bucket > 0 && video_phase_enabled();
     let probe_began = video_phase_began(timing);
@@ -1222,55 +1708,75 @@ fn decode_video_with_header_policy(
     if bucket > 0 && quick.is_some() {
         state.0.lock().unwrap().stats.video_fast_header_hits += 1;
     }
-    let data = if let Some(meta) = quick {
-        serde_json::json!({"streams":[{"codec_type":"video","width":meta.width,"height":meta.height}],"format":{"duration":meta.duration_ms.map(|ms|(ms as f64/1000.).to_string())}})
+    // A fragmented stream may need a different probe for metadata and for a frame.
+    let probe_key = version.filter(|_| quick.is_none() && !streaming);
+    let cached = probe_key.as_ref().and_then(|version| {
+        let mut lock = state.0.lock().unwrap();
+        let hit = lock.video_probes.iter().rev().find(|(k, _, _)| k == version)
+            .map(|(_, meta, seconds)| (meta.clone(), *seconds));
+        if hit.is_some() { lock.stats.geometry_header_reuses += 1; }
+        hit
+    });
+    let (meta, seconds) = if let Some(hit) = cached {
+        hit
     } else {
-        let mut cmd = hidden_command(runtime.join("ffprobe.exe"));
-        cmd.args(["-v","error","-protocol_whitelist","file,pipe","-show_entries","format=duration:stream=codec_type,width,height,duration,sample_aspect_ratio:stream_side_data=rotation","-of","json"]).arg(path);
-        run_process(cmd, &probe, &errors, state, timeout, bucket == 0)?;
-        let data = std::fs::read(&probe).map_err(|e| e.to_string())?;
-        if data.len() > 1024 * 1024 {
-            return Err(media_browser::ui_text!(msg_7fecc448a328).into());
+        let data = if let Some(meta) = quick {
+            serde_json::json!({"streams":[{"codec_type":"video","width":meta.width,"height":meta.height}],"format":{"duration":meta.duration_ms.map(|ms|(ms as f64/1000.).to_string())}})
+        } else {
+            let mut cmd = hidden_command(runtime.join("ffprobe.exe"));
+            if media_browser::media_path::network_mp4(path) {cmd.args(["-fflags", "+ignidx"]);}
+            cmd.args(["-v","error","-protocol_whitelist","file,pipe","-show_entries","format=duration:stream=codec_type,width,height,duration,sample_aspect_ratio:stream_side_data=rotation","-of","json"]).arg(path);
+            run_process(cmd, &probe, &errors, state, timeout, bucket == 0)?;
+            let data = std::fs::read(&probe).map_err(|e| e.to_string())?;
+            if data.len() > 1024 * 1024 {
+                return Err(media_browser::ui_text!(msg_7fecc448a328).into());
+            }
+            serde_json::from_slice::<serde_json::Value>(&data).map_err(|e| e.to_string())?
+        };
+        let stream = data["streams"]
+            .as_array()
+            .and_then(|s| s.iter().find(|s| s["codec_type"] == "video"))
+            .ok_or(media_browser::ui_text!(msg_0f8b140bb123))?;
+        let mut width = stream["width"].as_u64().unwrap_or(0) as u32;
+        let mut height = stream["height"].as_u64().unwrap_or(0) as u32;
+        if let Some((n, d)) = stream["sample_aspect_ratio"]
+            .as_str()
+            .and_then(|s| s.split_once(':'))
+            .and_then(|(n, d)| Some((n.parse::<f64>().ok()?, d.parse::<f64>().ok()?)))
+        {
+            if n > 0. && d > 0. {
+                width = (width as f64 * n / d).round().clamp(1., 16384.) as u32;
+            }
         }
-        serde_json::from_slice::<serde_json::Value>(&data).map_err(|e| e.to_string())?
-    };
-    let stream = data["streams"]
-        .as_array()
-        .and_then(|s| s.iter().find(|s| s["codec_type"] == "video"))
-        .ok_or(media_browser::ui_text!(msg_0f8b140bb123))?;
-    let mut width = stream["width"].as_u64().unwrap_or(0) as u32;
-    let mut height = stream["height"].as_u64().unwrap_or(0) as u32;
-    if let Some((n, d)) = stream["sample_aspect_ratio"]
-        .as_str()
-        .and_then(|s| s.split_once(':'))
-        .and_then(|(n, d)| Some((n.parse::<f64>().ok()?, d.parse::<f64>().ok()?)))
-    {
-        if n > 0. && d > 0. {
-            width = (width as f64 * n / d).round().clamp(1., 16384.) as u32;
+        let rotation = stream["side_data_list"]
+            .as_array()
+            .and_then(|list| list.iter().find_map(|r| r["rotation"].as_i64()))
+            .unwrap_or(0);
+        if rotation.unsigned_abs() % 180 == 90 {
+            std::mem::swap(&mut width, &mut height);
         }
-    }
-    let rotation = stream["side_data_list"]
-        .as_array()
-        .and_then(|list| list.iter().find_map(|r| r["rotation"].as_i64()))
-        .unwrap_or(0);
-    if rotation.unsigned_abs() % 180 == 90 {
-        std::mem::swap(&mut width, &mut height);
-    }
-    let seconds = data["format"]["duration"]
-        .as_str()
-        .and_then(|s| s.parse::<f64>().ok())
-        .or_else(|| {
-            stream["duration"]
-                .as_str()
-                .and_then(|s| s.parse::<f64>().ok())
-        });
-    let meta = ThumbMeta {
-        animated: false,
-        width,
-        height,
-        duration_ms: seconds
-            .filter(|s| s.is_finite() && *s >= 0.)
-            .map(|s| (s * 1000.) as u64),
+        let seconds = data["format"]["duration"]
+            .as_str()
+            .and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| {
+                stream["duration"]
+                    .as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+            });
+        let meta = ThumbMeta {
+            animated: false,
+            width,
+            height,
+            duration_ms: seconds
+                .filter(|s| s.is_finite() && *s >= 0.)
+                .map(|s| (s * 1000.) as u64),
+        };
+        if let Some(version) = probe_key.filter(|_| width > 0 && height > 0) {
+            let mut lock = state.0.lock().unwrap();
+            if lock.video_probes.len() >= 256 { lock.video_probes.pop_front(); }
+            lock.video_probes.push_back((version, meta.clone(), seconds));
+        }
+        (meta, seconds)
     };
     if meta.width > 0 && meta.height > 0 {
         notify(meta.clone());
@@ -1283,6 +1789,7 @@ fn decode_video_with_header_policy(
     let frame = cache.join(format!("{key}.frame.tmp.png"));
     let output = cache.join(format!("{key}.stdout.tmp"));
     let mut cmd = hidden_command(runtime.join("ffmpeg.exe"));
+    if media_browser::media_path::network_mp4(path) {cmd.args(["-fflags", "+ignidx"]);}
     cmd.args([
         "-v",
         "error",
@@ -1389,7 +1896,7 @@ fn decode_video_with_header_policy(
 }
 #[cfg(test)]
 fn prune_cache(cache: &Path, budget: u64) -> Result<(), String> {
-    prune_cache_cancelled(cache, budget, &|| false)
+    prune_cache_cancelled(cache, budget, &|| false).map(|_| ())
 }
 fn scaled_jpeg_job(job: &ThumbJob) -> bool {
     job.bucket > 0
@@ -1400,11 +1907,16 @@ fn scaled_jpeg_job(job: &ThumbJob) -> bool {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"))
 }
+fn local_metadata_header_job(job: &ThumbJob) -> bool {
+    job.bucket == 0 && job.decode_bucket == 0 && job.region.is_none()
+        && job.priority < 4 && job.file.kind == MediaKind::Image
+        && (!media_browser::media_path::virtual_hint(&job.file.path) || job.priority <= 1)
+}
 fn prune_cache_cancelled(
     cache: &Path,
     budget: u64,
     cancelled: &dyn Fn() -> bool,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let mut entries = Vec::new();
     let mut bytes = 0u64;
     for (i, entry) in std::fs::read_dir(cache)
@@ -1413,7 +1925,7 @@ fn prune_cache_cancelled(
         .enumerate()
     {
         if i % 128 == 0 && cancelled() {
-            return Ok(());
+            return Ok(bytes);
         }
         let path = entry.path();
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
@@ -1432,12 +1944,14 @@ fn prune_cache_cancelled(
             ));
         }
     }
-    entries.sort_by_key(|e| e.0);
+    if bytes <= budget {
+        return Ok(bytes);
+    }
+    // Free a small reserve to avoid a full scan for every new PNG at capacity.
+    let target = budget - budget / 32;
+    entries.sort_unstable_by_key(|e| e.0);
     for (_, size, path) in entries {
-        if cancelled() {
-            return Ok(());
-        }
-        if bytes <= budget {
+        if cancelled() || bytes <= target {
             break;
         }
         if std::fs::remove_file(&path).is_ok() {
@@ -1445,7 +1959,7 @@ fn prune_cache_cancelled(
             let _ = std::fs::remove_file(path.with_extension("json"));
         }
     }
-    Ok(())
+    Ok(bytes)
 }
 struct TemporaryFiles(Vec<PathBuf>);
 impl Drop for TemporaryFiles {
@@ -1459,6 +1973,32 @@ impl Drop for TemporaryFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_pixels_preserve_rgb_and_every_alpha() {
+        for (w, h) in [(1, 1), (3, 7), (257, 1), (512, 341)] {
+            let rgb = image::RgbImage::from_fn(w, h, |x,y| {
+                image::Rgb([x as u8, y as u8, (x * 39 + y * 77) as u8])
+            });
+            let reference = DynamicImage::ImageRgb8(rgb.clone()).into_rgba8();
+            assert_eq!(packed_rgb(reference.as_raw()), *rgb.as_raw());
+            assert_eq!(preview_rgba(DynamicImage::ImageRgb8(rgb)), reference);
+            let size = [w as usize, h as usize];
+            let mut data = reference.into_raw();
+            assert!(fully_opaque(&data));
+            assert_eq!(display_pixels(size, &data).pixels,
+                egui::ColorImage::from_rgba_unmultiplied(size, &data).pixels);
+            let last = data.len() - 1;
+            data[last] = 254;
+            assert!(!fully_opaque(&data));
+            for (idx, p) in data.chunks_exact_mut(4).enumerate() { p[3] = idx as u8; }
+            assert_eq!(display_pixels(size, &data).pixels,
+                egui::ColorImage::from_rgba_unmultiplied(size, &data).pixels);
+            let img = image::RgbaImage::from_raw(w,h,data).unwrap();
+            assert_eq!(preview_rgba(DynamicImage::ImageRgba8(img.clone())),img);
+        }
+    }
+
     fn fixture() -> PathBuf {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target/test-fixtures")
@@ -1525,6 +2065,7 @@ mod tests {
                 &state,
                 &|_| {},
                 false,
+                None,
             )
             .unwrap();
             let after = decode_video_with_header_policy(
@@ -1535,6 +2076,7 @@ mod tests {
                 &state,
                 &|_| {},
                 true,
+                None,
             )
             .unwrap();
             assert_eq!(before.0, after.0);
@@ -1577,6 +2119,30 @@ mod tests {
         assert!(!can_lend_video_worker(&state));
     }
     #[test]
+    fn compact_bridge_is_exact_and_only_matches_its_target() {
+        let path = fixture().join("alpha.png");
+        let original = image::RgbaImage::from_fn(1200, 800, |x, y| {
+            image::Rgba([x as u8, y as u8, (x*y) as u8, (x+y) as u8])
+        });
+        original.save(&path).unwrap();
+        let mut j = job(path);
+        let state = Arc::new((Mutex::new(State { generation: j.generation, ..Default::default() }), Condvar::new()));
+        j.bucket = 64;
+        let (soft, _) = decode_preview_cached(&j, &state).unwrap();
+        assert_eq!(soft, image::imageops::thumbnail(&original, 64, 43));
+        let clear = image::imageops::thumbnail(&original, 256, 171);
+        assert_eq!(state.0.lock().unwrap().decoded_bytes, clear.as_raw().len());
+        j.bucket = 256;
+        assert_eq!(decode_preview_cached(&j, &state).unwrap().0, clear);
+        assert_eq!(state.0.lock().unwrap().decoded_bytes, 0);
+        assert_eq!(state.0.lock().unwrap().stats.source_decodes, 1);
+        j.bucket = 64;
+        decode_preview_cached(&j, &state).unwrap();
+        j.bucket = 2048;
+        assert_eq!(decode_preview_cached(&j, &state).unwrap().0, original);
+    }
+
+    #[test]
     fn progressive_source_reuse_preserves_aspect_and_rejects_replaced_source() {
         let root = fixture();
         let path = root.join("cached.png");
@@ -1611,12 +2177,49 @@ mod tests {
         assert!(replaced.get_pixel(0, 0)[1] > 200);
     }
     #[test]
+    fn geometry_header_reuse_requires_the_same_file_version() {
+        let root = fixture();
+        let path = root.join("versioned-geometry.png");
+        image::RgbaImage::new(300, 700).save(&path).unwrap();
+        let mut geometry = job(std::fs::canonicalize(&path).unwrap());
+        geometry.bucket = 0; geometry.decode_bucket = 0;
+        let state = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        let cache = root.join("geometry-reuse-cache");
+        decode_job(&geometry, &cache, &state).unwrap();
+        let mut pixels = geometry.clone(); pixels.bucket = 256;
+        let first = decode_job(&pixels, &cache, &state).unwrap();
+        assert_eq!((first.meta.width, first.meta.height), (300, 700));
+        assert_eq!(state.0.lock().unwrap().stats.geometry_header_reuses, 1);
+        image::RgbaImage::new(900, 100).save(&path).unwrap();
+        assert!(decode_job(&pixels, &cache, &state).is_err());
+        pixels.file.fingerprint = fingerprint(&path).unwrap();
+        let second = decode_job(&pixels, &cache, &state).unwrap();
+        assert_eq!((second.meta.width, second.meta.height), (900, 100));
+        assert_eq!(state.0.lock().unwrap().stats.geometry_header_reuses, 1);
+    }
+    #[test]
     fn dimensions_only_job_does_not_decode_or_cache_pixels() {
         let root = fixture();
         let path = root.join("geometry.png");
         image::RgbaImage::new(300, 700).save(&path).unwrap();
-        let mut job = job(path);
+        let mut job = job(std::fs::canonicalize(path).unwrap());
         job.bucket = 0;
+        job.decode_bucket = 0;
+        assert!(local_metadata_header_job(&job));
+        let mut other = job.clone();
+        other.bucket = 256;
+        assert!(!local_metadata_header_job(&other));
+        other = job.clone(); other.priority = 4;
+        assert!(!local_metadata_header_job(&other));
+        other = job.clone(); other.file.kind = MediaKind::Video;
+        assert!(!local_metadata_header_job(&other));
+        #[cfg(windows)] {
+            other = job.clone(); other.file.path = PathBuf::from(r"\\server\share\image.png");
+            other.priority = 1;
+            assert!(local_metadata_header_job(&other));
+            other.priority = 3;
+            assert!(!local_metadata_header_job(&other));
+        }
         let state = Arc::new((Mutex::new(State::default()), Condvar::new()));
         let result = decode_job(&job, &root.join("cache"), &state).unwrap();
         assert_eq!(result.image.as_raw().len(), 0);
@@ -1916,7 +2519,96 @@ mod tests {
             thread::sleep(Duration::from_millis(2));
         }
         assert!(service.poll().is_none());
-        assert_eq!(std::fs::read_dir(root.join("cache")).unwrap().count(), 0);
+        // Metadata-only traversal must not even create the cache directory.
+        assert!(!root.join("cache").try_exists().unwrap());
+    }
+
+    #[test]
+    fn packed_area_keeps_channels_separate_and_rounds_once() {
+        for (sw, sh, w, h) in [(1024, 768, 64, 48), (800, 640, 64, 51), (257, 255, 32, 30)] {
+            let src = image::RgbaImage::from_fn(sw, sh, |x, y| {
+                image::Rgba([255, 255, (x * y) as u8, (x * 39 + y * 77) as u8])
+            });
+            assert_eq!(reduce_rgba(&src, w, h), image::imageops::thumbnail(&src, w, h));
+        }
+    }
+
+    #[test]
+    fn small_areas_round_once_including_transparency() {
+        let src = image::RgbaImage::from_fn(8, 6, |x, y| {
+            image::Rgba([((x & 1) * (y & 1)) as u8, 255, (x * 21) as u8, (y * 33) as u8])
+        });
+        for w in 1..=8 {
+            for h in 1..=6 {
+                assert_eq!(reduce_rgba(&src, w, h), image::imageops::thumbnail(&src, w, h));
+            }
+        }
+        assert_eq!(reduce_rgba(&src, 4, 3).get_pixel(0, 0)[0], 0);
+    }
+
+    #[test]
+    fn reduced_rgba_matches_reference_for_fractional_and_thin_images() {
+        for (w, h) in [(1, 511), (801, 1), (127, 223), (227, 225), (960, 640), (512, 512), (1024, 768), (512, 342), (1001, 509)] {
+            let pixels = image::RgbaImage::from_fn(w, h, |x, y| {
+                image::Rgba((x ^ y.wrapping_mul(317)).wrapping_mul(0xa501325b).to_le_bytes())
+            });
+            for bucket in [1, 17, 64, 256, 512] {
+                let result = fit_preview(&pixels, bucket);
+                let reference = image::imageops::thumbnail(&pixels, result.width(), result.height());
+                assert!(result == reference, "{w}x{h} at {bucket}");
+            }
+        }
+    }
+
+    #[test]
+    fn idle_cache_completion_never_suppresses_visible_pixels() {
+        let root = fixture();
+        let path = root.join("source.jpg");
+        image::RgbImage::from_pixel(620, 510, image::Rgb([64, 92, 108])).save(&path).unwrap();
+        let visible = job(path);
+        let mut idle = visible.clone();
+        idle.priority = IDLE_JPEG;
+        assert_eq!(idle.key(), visible.key());
+        assert_ne!(idle.request_key(), visible.request_key());
+        let service = ThumbnailService::new(root.join("cache"), || {});
+        service.set_requests(1, vec![idle.clone()]);
+        let start = Instant::now();
+        while !service.shared.0.lock().unwrap().delivered.contains(&idle.request_key()) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(service.poll().is_none());
+        assert!(service.poll_metadata().is_none());
+        service.set_requests(1, vec![visible.clone()]);
+        loop {
+            if let Some(event) = service.poll() {
+                assert_eq!(event.key, visible.key());
+                assert!(event.result.unwrap().cache_hit);
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn assert_upload_matches(actual: UploadPixels, expected: &image::RgbaImage) {
+        let size = [expected.width() as usize, expected.height() as usize];
+        let reference = egui::ColorImage::from_rgba_unmultiplied(size, expected.as_raw());
+        let image = actual.into_color();
+        assert_eq!(image.size, size);
+        assert_eq!(image.pixels, reference.pixels);
+    }
+
+    #[test]
+    fn worker_upload_preserves_alpha_and_byte_accounting() {
+        for (w, h) in [(2, 2), (512, 512), (513, 512)] {
+            let img = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([7, 89, 234, (x + y) as u8]));
+            let expected = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+            let upload = UploadPixels::prepare(img);
+            assert_eq!(matches!(upload, UploadPixels::Prepared(_)), w <= 512);
+            assert_eq!(upload.bytes(), (w * h * 4) as usize);
+            assert!(upload.into_color().pixels == expected.pixels);
+        }
     }
 
     #[test]
@@ -1990,10 +2682,11 @@ mod tests {
             job.file.kind = kind;
             job.generation = generation;
             ThumbResult {
+                request_key: job.key(),
                 key: format!("fixture-{id}"),
                 job,
                 result: Ok(ThumbPixels {
-                    image: image::RgbaImage::new(2, 2),
+                    image: UploadPixels::prepare(image::RgbaImage::new(2, 2)),
                     meta: ThumbMeta {
                         animated: false,
                         width: 2,
@@ -2057,6 +2750,7 @@ mod tests {
             job.id = id;
             job.bucket = bucket;
             ThumbResult {
+                request_key: job.key(),
                 key: job.key(),
                 job,
                 result: Err("unused result fixture".into()),
@@ -2087,10 +2781,11 @@ mod tests {
             job.id = id;
             job.priority = priority;
             ThumbResult {
+                request_key: job.key(),
                 key: job.key(),
                 job,
                 result: Ok(ThumbPixels {
-                    image: image::RgbaImage::new(1, 1),
+                    image: UploadPixels::prepare(image::RgbaImage::new(1, 1)),
                     meta: ThumbMeta {
                         animated: false,
                         width: 1,
@@ -2102,6 +2797,16 @@ mod tests {
             }
         };
         let shared = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        {
+            let mut s = shared.0.lock().unwrap();
+            s.generation = base.generation;
+            s.wanted.insert(base.key());
+        }
+        let one = result(1, 2);
+        let q = VecDeque::from([result(2, 2)]);
+        assert!(ready_fits(&VecDeque::new(), &one, 1));
+        assert!(!ready_fits(&q, &one, 7));
+        assert!(ready_fits(&q, &one, 8));
         for id in 1..=8 {
             assert!(send_ready(&shared, result(id, 2), &|| {}));
         }
@@ -2149,6 +2854,31 @@ mod tests {
         assert_eq!(shared.0.lock().unwrap().ready.len(), 8);
     }
     #[test]
+    fn filmstrip_reuses_versioned_video_cover_without_decoding_or_writing_another_copy() {
+        let root = fixture();
+        let path = root.join("sample.mp4");
+        std::fs::write(&path, b"not a decodable video").unwrap();
+        let small = job(path.clone());
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let state = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        let mut large = small.clone();
+        large.bucket = 512;
+        large.decode_bucket = 512;
+        let key = large.key();
+        let meta = ThumbMeta { animated: false, width: 1920, height: 1080, duration_ms: Some(1234) };
+        std::fs::write(cache.join(format!("{key}.json")), serde_json::to_vec(&meta).unwrap()).unwrap();
+        image::RgbaImage::new(512, 288).save(cache.join(format!("{key}.png"))).unwrap();
+        let hit = decode_job(&small, &cache, &state).unwrap();
+        assert!(hit.cache_hit);
+        assert_eq!(hit.image.dimensions(), (256, 144));
+        assert_eq!(hit.meta.duration_ms, Some(1234));
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 2);
+        std::fs::write(&path, b"changed").unwrap();
+        assert!(decode_job(&small, &cache, &state).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn warm_clear_preview_uses_real_bucket_and_corrupt_or_stale_cache_cannot_bypass_checks() {
         let root = fixture();
         let path = root.join("progressive.png");
@@ -2182,7 +2912,7 @@ mod tests {
             assert_eq!(event.key, clear.key());
             let pixels = event.result.unwrap();
             assert!(pixels.cache_hit);
-            assert_eq!(pixels.image, expected);
+            assert_upload_matches(pixels.image, &expected);
             assert_eq!(service.stats().source_decodes, 0);
             assert_eq!(service.stats().decodes, 0);
         }
@@ -2196,7 +2926,7 @@ mod tests {
             assert_eq!(event.key, preview.key());
             let pixels = event.result.unwrap();
             assert!(!pixels.cache_hit);
-            assert!(pixels.image.width().max(pixels.image.height()) <= 64);
+            assert!(pixels.image.into_color().size.into_iter().max().unwrap() <= 64);
         }
         assert_eq!(std::fs::read(&path).unwrap(), source);
         expected.save(&clear_path).unwrap();
@@ -2206,6 +2936,120 @@ mod tests {
         let service = ThumbnailService::new(cache, || {});
         service.set_requests(1, vec![preview]);
         assert!(receive(&service).result.is_err());
+    }
+    #[test]
+    fn soft_pixels_available_before_encoding_and_never_published_for_a_cache_hit() {
+        let root=fixture();
+        let path=root.join("generated.png");
+        image::RgbaImage::from_pixel(146,120,image::Rgba([11,12,13,150])).save(&path).unwrap();
+        let mut j=job(path);
+        j.bucket=64;
+        j.decode_bucket=256;
+        let cache=root.join("cache");
+        let state=Arc::new((Mutex::new(State::default()),Condvar::new()));
+        let key=j.key();
+        {
+            let mut s=state.0.lock().unwrap();
+            s.generation=j.generation;
+            s.wanted.insert(key.clone());
+        }
+        let dest=cache.join(format!("{key}.png"));
+        let first=decode_and_store(&j,&cache,&state,&|_|{},|image,meta|{
+            assert!(!dest.exists());
+            assert!(publish_preview(&j,&key,image,meta,&state,&||{}));
+            true
+        }).unwrap();
+        assert_upload_matches(take_ready(&state).unwrap().result.unwrap().image, &first.image);
+        assert!(dest.exists());
+        let hit=decode_and_store(&j,&cache,&state,&|_|{},|_,_|panic!("double delivery")).unwrap();
+        assert!(hit.cache_hit);
+        assert_eq!(first.image,hit.image);
+    }
+    #[test]
+    fn full_queue_keeps_local_jpeg_previews_in_memory_and_cancels_on_change() {
+        let root = fixture();
+        let cache = root.join("preview-queue");
+        let mut jobs = Vec::new();
+        for id in 1..=16 {
+            let path = root.join(format!("{id}.jpg"));
+            image::RgbImage::from_pixel(80, 40, image::Rgb([id, 80, 10])).save(&path).unwrap();
+            let mut low = job(path.canonicalize().unwrap());
+            low.id = id.into();
+            low.bucket = 64;
+            jobs.push(low);
+        }
+        let service = ThumbnailService::new(cache.clone(), || {});
+        service.set_requests(1, jobs.clone());
+        let start = Instant::now();
+        while service.stats().transient_jpeg_previews <= 8 {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(service.shared.0.lock().unwrap().ready.len(), 8);
+        assert!(!cache.try_exists().unwrap());
+        let mut replacement = jobs.pop().unwrap();
+        replacement.generation = 2;
+        service.set_requests(2, vec![replacement]);
+        loop {
+            if let Some(event) = service.poll() {
+                assert_eq!((event.job.generation, event.job.id), (2, 16));
+                assert_eq!(event.result.unwrap().image.into_color().size, [64, 32]);
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(2));
+        }
+        drop(service);
+        assert!(!cache.try_exists().unwrap());
+    }
+
+    #[test]
+    fn medium_jpeg_bridge_only_retains_target_pixels() {
+        let path = fixture().join("medium.jpg");
+        image::RgbImage::from_fn(1600, 900, |x,y| image::Rgb([x as u8, y as u8, 27]))
+            .save(&path).unwrap();
+        let mut j = job(path.canonicalize().unwrap());
+        let state = Arc::new((Mutex::new(State { generation: j.generation, ..Default::default() }), Condvar::new()));
+        let original = decode_preview(&j.file.path, j.bucket).unwrap().0;
+        assert!(original.as_raw().len() > 256 * 1024 && original.as_raw().len() <= 1024 * 1024);
+        j.bucket = 64;
+        assert_eq!(decode_preview_cached(&j, &state).unwrap().0, fit_preview(&original, 64));
+        j.bucket = j.decode_bucket;
+        let expected = fit_preview(&original, j.bucket);
+        assert_eq!(state.0.lock().unwrap().decoded_bytes, expected.as_raw().len());
+        assert_eq!(decode_preview_cached(&j, &state).unwrap().0, expected);
+        assert_eq!(state.0.lock().unwrap().decoded_bytes, 0);
+    }
+
+    #[test]
+    fn local_list_jpeg_publishes_soft_pixels_and_persists_only_clear() {
+        let root = fixture();
+        let path = root.join("list.jpg");
+        image::RgbImage::from_fn(960, 640, |x, y| image::Rgb([x as u8, y as u8, 80]))
+            .save(&path).unwrap();
+        let clear = job(path.canonicalize().unwrap());
+        let mut low = clear.clone();
+        low.bucket = 64;
+        let cache = root.join("thumbs");
+        let key = low.request_key();
+        let state = Arc::new((Mutex::new(State {
+            generation: low.generation, wanted: HashSet::from([key.clone()]), ..Default::default()
+        }), Condvar::new()));
+        let soft = decode_and_store(&low, &cache, &state, &|_| {}, |pixels, meta|
+            publish_preview(&low, &key, pixels, meta, &state, &|| {})).unwrap();
+        assert_upload_matches(take_ready(&state).unwrap().result.unwrap().image, &soft.image);
+        assert!(!cache.exists());
+        assert_eq!(state.0.lock().unwrap().stats.transient_jpeg_previews, 1);
+        let expected = decode_job(&clear, &cache, &state).unwrap();
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 2);
+        let (warm, hit) = cached_clear_preview(&low, &cache).unwrap();
+        assert_eq!(warm.key(), clear.key());
+        assert!(hit.cache_hit);
+        assert_eq!(expected.image, hit.image);
+        let fallback = root.join("fallback");
+        let persisted = decode_job(&low, &fallback, &state).unwrap();
+        assert_eq!(soft.image, persisted.image);
+        assert!(decode_job(&low, &fallback, &state).unwrap().cache_hit);
     }
     #[test]
     fn warm_cache_hits_do_not_repeat_full_directory_maintenance() {
@@ -2232,7 +3076,7 @@ mod tests {
                 if let Some(event) = service.poll() {
                     let result = event.result.unwrap();
                     assert_eq!(result.meta.width, 160);
-                    assert_eq!(result.image.get_pixel(0, 0).0, [30, 90, 180, 255]);
+                    assert_eq!(result.image.into_color().pixels[0].to_array(), [30, 90, 180, 255]);
                     hits += u64::from(result.cache_hit);
                     count += 1;
                 }
@@ -2260,6 +3104,35 @@ mod tests {
         assert_eq!(service.stats().cache_hits, 40);
         drop(service);
     }
+    #[test]
+    fn maintenance_accounts_for_bytes_instead_of_small_write_batches() {
+        let mut state = State::default();
+        for _ in 0..300 { state.cache_written(1024); }
+        assert!(!state.maintenance_pending);
+        state.cache_written(CACHE_BUDGET);
+        assert!(state.maintenance_pending);
+    }
+
+    #[test]
+    #[ignore = "Uses locked ffprobe and ffmpeg with the AVI fixture"]
+    fn video_probe_reused_across_buckets_only_for_matching_version() {
+        let cache = fixture();
+        let state = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        let mut j = job(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test-media/test-mpeg4-mp3.avi"));
+        j.bucket = 0;
+        let original = decode_job(&j, &cache, &state).unwrap();
+        j.bucket = 256;
+        let cover = decode_job(&j, &cache, &state).unwrap();
+        assert_eq!(cover.meta.duration_ms, original.meta.duration_ms);
+        assert_eq!(state.0.lock().unwrap().stats.geometry_header_reuses, 1);
+        let fresh = Arc::new((Mutex::new(State::default()), Condvar::new()));
+        let baseline = decode_job(&j, &fixture(), &fresh).unwrap();
+        assert_eq!(cover.image, baseline.image);
+        j.file.fingerprint.bytes += 1;
+        assert!(decode_job(&j, &cache, &state).is_err());
+        assert_eq!(state.0.lock().unwrap().stats.geometry_header_reuses, 1);
+    }
+
     #[test]
     fn pruning_is_cancellable_bounded_and_preserves_unowned_files() {
         let root = fixture();

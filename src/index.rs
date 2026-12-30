@@ -80,7 +80,7 @@ impl Repository {
     }
     fn ensure_dir(db: &Connection, path: &Path) -> IndexResult<()> {
         let parent = path.parent().map(path_blob);
-        db.execute("INSERT INTO directories(path,parent,display) VALUES(?1,?2,?3) ON CONFLICT(path) DO UPDATE SET parent=excluded.parent,display=excluded.display",params![path_blob(path),parent,path.to_string_lossy()])?;
+        db.prepare_cached("INSERT INTO directories(path,parent,display) VALUES(?1,?2,?3) ON CONFLICT(path) DO UPDATE SET parent=excluded.parent,display=excluded.display WHERE parent IS NOT excluded.parent OR display IS NOT excluded.display")?.execute(params![path_blob(path),parent,path.to_string_lossy()])?;
         Ok(())
     }
     pub fn begin_scan(&mut self, root: &Path, generation: u64) -> IndexResult<()> {
@@ -125,22 +125,39 @@ impl Repository {
         match event {
             ScanEvent::Batch { files, .. } => {
                 let tx = self.db.transaction()?;
-                for file in files {
-                    if self.recycled.get(&path_blob(&file.path)) == Some(&file.fingerprint) {
-                        continue;
-                    }
-                    Self::ensure_dir(&tx, &file.parent)?;
-                    let path = path_blob(&file.path);
-                    // Changed source data invalidates only its derived metadata and thumbnail references.
-                    tx.execute("DELETE FROM thumbnails WHERE media_id IN (SELECT id FROM media WHERE path=?1 AND (bytes<>?2 OR modified_ns<>?3))",params![path,file.fingerprint.bytes,file.fingerprint.modified_ns])?;
-                    tx.prepare_cached("INSERT INTO media(path,parent,kind,bytes,modified_ns,seen_scan) VALUES(?1,?2,?3,?4,?5,?6)
+                {
+                    let mut touch = tx.prepare_cached(
+                        "UPDATE media SET seen_scan=?6 WHERE path=?1 AND parent=?2 AND kind=?3 AND bytes=?4 AND modified_ns=?5"
+                    )?;
+                    let mut invalidate = tx.prepare_cached(
+                        "DELETE FROM thumbnails WHERE media_id IN (SELECT id FROM media WHERE path=?1 AND (bytes<>?2 OR modified_ns<>?3))"
+                    )?;
+                    let mut upsert = tx.prepare_cached("INSERT INTO media(path,parent,kind,bytes,modified_ns,seen_scan) VALUES(?1,?2,?3,?4,?5,?6)
                         ON CONFLICT(path) DO UPDATE SET parent=excluded.parent,kind=excluded.kind,bytes=excluded.bytes,modified_ns=excluded.modified_ns,seen_scan=excluded.seen_scan,
                         width=CASE WHEN media.bytes<>excluded.bytes OR media.modified_ns<>excluded.modified_ns THEN NULL ELSE media.width END,
                         height=CASE WHEN media.bytes<>excluded.bytes OR media.modified_ns<>excluded.modified_ns THEN NULL ELSE media.height END,
                         duration_ms=CASE WHEN media.bytes<>excluded.bytes OR media.modified_ns<>excluded.modified_ns THEN NULL ELSE media.duration_ms END,
                         error=CASE WHEN media.bytes<>excluded.bytes OR media.modified_ns<>excluded.modified_ns THEN NULL ELSE media.error END,
-                        revision=media.revision+CASE WHEN media.bytes<>excluded.bytes OR media.modified_ns<>excluded.modified_ns THEN 1 ELSE 0 END")?
-                        .execute(params![path,path_blob(&file.parent),kind_text(file.kind),file.fingerprint.bytes,file.fingerprint.modified_ns,scan_id])?;
+                        revision=media.revision+CASE WHEN media.bytes<>excluded.bytes OR media.modified_ns<>excluded.modified_ns THEN 1 ELSE 0 END")?;
+                    // Scanner batches usually contain siblings, but may span parents.
+                    let mut last_parent: Option<(&Path, Vec<u8>)> = None;
+                    for file in &files {
+                        let path = path_blob(&file.path);
+                        if self.recycled.get(&path) == Some(&file.fingerprint) { continue; }
+                        if last_parent.as_ref().is_none_or(|(p, _)| p.as_os_str() != file.parent.as_os_str()) {
+                            Self::ensure_dir(&tx, &file.parent)?;
+                            last_parent = Some((&file.parent, path_blob(&file.parent)));
+                        }
+                        let parent = &last_parent.as_ref().unwrap().1;
+                        let fp = &file.fingerprint;
+                        let kind = kind_text(file.kind);
+                        // Preserve IDs, revisions and derived data on an exact match.
+                        if touch.execute(params![path, parent, kind, fp.bytes, fp.modified_ns, scan_id])? == 1 {
+                            continue;
+                        }
+                        invalidate.execute(params![path, fp.bytes, fp.modified_ns])?;
+                        upsert.execute(params![path, parent, kind, fp.bytes, fp.modified_ns, scan_id])?;
+                    }
                 }
                 tx.commit()?;
             }
@@ -262,7 +279,7 @@ impl Repository {
             ))
         })?;
         let mut files = Vec::new();
-        let mut direct: HashMap<PathBuf, Counts> = HashMap::new();
+        let mut direct: HashMap<PathBuf, (Counts, u64)> = HashMap::new();
         for row in raw {
             let (
                 id,
@@ -283,7 +300,12 @@ impl Repository {
             } else {
                 MediaKind::Video
             };
-            direct.entry(parent.clone()).or_default().add(kind);
+            let totals = match direct.get_mut(&parent) {
+                Some(totals) => totals,
+                None => direct.entry(parent.clone()).or_default(),
+            };
+            totals.0.add(kind);
+            totals.1 = totals.1.saturating_add(bytes);
             files.push(MediaRecord {
                 id,
                 file: MediaFile {
@@ -314,7 +336,7 @@ impl Repository {
         for row in rows {
             let (path, parent, state, modified_ns) = row?;
             let path = path_from_blob(&path)?;
-            let counts = direct.remove(&path).unwrap_or_default();
+            let (counts, recursive_bytes) = direct.remove(&path).unwrap_or_default();
             let state = match state.as_str() {
                 "complete" => ScanState::Complete,
                 "partial" => ScanState::Partial,
@@ -324,21 +346,13 @@ impl Repository {
             directories.push(DirectoryRecord {
                 path,
                 modified_ns,
-                recursive_bytes: 0,
+                recursive_bytes,
                 parent: parent.map(|b| path_from_blob(&b)).transpose()?,
                 direct: counts,
                 recursive: counts,
                 state,
                 subtree_complete: state == ScanState::Complete,
             });
-        }
-        let mut direct_bytes: HashMap<PathBuf, u64> = HashMap::new();
-        for file in &files {
-            let total = direct_bytes.entry(file.file.parent.clone()).or_default();
-            *total = total.saturating_add(file.file.fingerprint.bytes);
-        }
-        for directory in &mut directories {
-            directory.recursive_bytes = direct_bytes.remove(&directory.path).unwrap_or(0);
         }
         // Children precede parents so each count and completeness bit is propagated exactly once.
         directories.sort_by_key(|d| std::cmp::Reverse(d.path.components().count()));
@@ -485,6 +499,28 @@ mod tests {
         })
         .unwrap();
     }
+    #[test]
+    fn warm_scan_keeps_versions_and_prunes_only_missing_rows_across_parents() {
+        let root = root();
+        let child = root.join("nested");
+        let a = file(&root.join("one.jpg"), 100);
+        let b = file(&child.join("two.jpg"), 42);
+        let mut repo = Repository::memory().unwrap();
+        repo.begin_scan(&root, 1).unwrap();
+        batch(&mut repo, 1, vec![a.clone(), b.clone(), file(&root.join("gone.jpg"), 77)]);
+        let id = repo.record_for_path(&a.path).unwrap().unwrap();
+        repo.write_metadata(id, &a.fingerprint, Some(800), Some(600), None, None).unwrap();
+        repo.begin_scan(&root, 2).unwrap();
+        batch(&mut repo, 2, vec![b, a.clone()]);
+        dir(&mut repo, 2, &child, vec![], true);
+        dir(&mut repo, 2, &root, vec![child], true);
+        let view = repo.snapshot().unwrap();
+        assert_eq!(view.files.len(), 2);
+        let kept = view.files.iter().find(|r| r.id == id).unwrap();
+        assert_eq!((kept.width, kept.height, kept.revision), (Some(800), Some(600), 0));
+        assert_eq!(view.directories.iter().find(|d| d.path == root).unwrap().recursive_bytes, 142);
+    }
+
     #[test]
     fn optional_directory_time_upgrade_keeps_cached_media_and_legacy_schema_readable() {
         let root=root();let mut repo=Repository::memory().unwrap();

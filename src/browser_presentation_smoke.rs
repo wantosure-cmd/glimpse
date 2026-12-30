@@ -50,13 +50,16 @@ impl PresentationSmoke {
         self.pointer(point, false);
     }
     fn space(&mut self) {
+        self.key(egui::Key::Space, Default::default());
+    }
+    fn key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
         for pressed in [true, false] {
             self.events.push(egui::Event::Key {
-                key: egui::Key::Space,
-                physical_key: Some(egui::Key::Space),
+                key,
+                physical_key: Some(key),
                 pressed,
                 repeat: false,
-                modifiers: Default::default(),
+                modifiers,
             });
         }
     }
@@ -238,7 +241,7 @@ impl PresentationSmoke {
             }
             19 => {
                 if let Some(d) = &b.detail {
-                    for id in b.presentation.ids(d.id) {
+                    for &id in b.presentation.ids(&p, &d.id) {
                         if !self.seen.contains(&id) {
                             self.seen.push(id);
                         }
@@ -280,6 +283,35 @@ impl PresentationSmoke {
                     fail = Some("caption intercepted path control");
                 } else {
                     self.capture(b, ctx, "caption-controls");
+                    self.key(egui::Key::Escape, Default::default());
+                }
+            }
+            25 => {
+                if b.path_editing {
+                    fail = Some("Escape did not cancel location editing");
+                } else {
+                    self.key(egui::Key::L, egui::Modifiers::CTRL);
+                }
+            }
+            26 => {
+                if !b.path_editing || !ctx.text_edit_focused() {
+                    fail = Some("Ctrl+L did not focus location editing");
+                } else {
+                    self.events.push(egui::Event::Text("test".into()));
+                }
+            }
+            27 => {
+                if b.root_text != "test" {
+                    fail = Some("Location shortcut did not select the current path");
+                } else {
+                    self.key(egui::Key::Escape, Default::default());
+                }
+            }
+            28 => {
+                if b.path_editing || b.root_text != display_path(&p.snapshot.root) {
+                    fail = Some("Cancelled location edit did not restore current path");
+                } else {
+                    self.capture(b, ctx, "location-shortcut");
                     self.finish(ctx, None);
                     return;
                 }

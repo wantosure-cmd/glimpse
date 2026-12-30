@@ -35,6 +35,9 @@ pub struct ScrollBenchmark {
     offset: f32,
     direction: f32,
     samples: Vec<Sample>,
+    eviction_peak: usize,
+    eviction_bursts: usize,
+    eviction_count: usize,
     finished: bool,
     controlled_4k: bool,
     fling: bool,
@@ -47,11 +50,18 @@ pub struct ScrollBenchmark {
     pub legacy_preparation: bool,
     jump_to_bottom: bool,
     jump_target: Option<f32>,
+    skip_screenshot: bool,
     screenshot_worker: bool,
     screenshot_timing: Arc<Mutex<serde_json::Value>>,
 }
 
 impl ScrollBenchmark {
+    pub fn record_eviction(&mut self, removed: usize) {
+        self.eviction_count += removed;
+        self.eviction_peak = self.eviction_peak.max(removed);
+        self.eviction_bursts += usize::from(removed > 3);
+    }
+
     pub fn from_args(args: &[String]) -> Option<Self> {
         let index = args.iter().position(|s| s == "--benchmark-scroll")?;
         let seconds: f64 = args.get(index + 1)?.parse().ok()?;
@@ -74,6 +84,9 @@ impl ScrollBenchmark {
             offset: 0.,
             direction: 1.,
             samples: Vec::new(),
+            eviction_peak: 0,
+            eviction_bursts: 0,
+            eviction_count: 0,
             finished: false,
             controlled_4k: args.iter().any(|s| s == "--benchmark-surface-4k"),
             fling: args.iter().any(|s| s == "--benchmark-scroll-fling"),
@@ -93,6 +106,7 @@ impl ScrollBenchmark {
                 .any(|s| s == "--benchmark-experimental-jpeg-direct"),
             jump_to_bottom: args.iter().any(|s| s == "--benchmark-jump-to-bottom"),
             jump_target: None,
+            skip_screenshot: args.iter().any(|s| s == "--benchmark-no-screenshot"),
             screenshot_worker: args.iter().any(|s| s == "--benchmark-screenshot-worker"),
             screenshot_timing: Arc::new(Mutex::new(serde_json::Value::Null)),
             legacy_preparation: args.iter().any(|s| s == "--benchmark-legacy-preparation"),
@@ -202,7 +216,7 @@ impl ScrollBenchmark {
             cache_hits,
             failures,
         });
-        if self.samples.len() == 120 {
+        if !self.skip_screenshot && self.samples.len() == 120 {
             let path = self.output.with_extension("png");
             let worker = self.screenshot_worker;
             let timing = self.screenshot_timing.clone();
@@ -214,10 +228,10 @@ impl ScrollBenchmark {
                     let callback_delay_ms = requested.elapsed().as_secs_f64()*1000.;
                     let encode = move || {
                         let began = Instant::now();
-                        let rgba: Vec<u8> = pixels.pixels.iter().flat_map(|p| p.to_array()).collect();
+                        let rgba = pixels.as_raw();
                         let conversion_ms = began.elapsed().as_secs_f64()*1000.;
                         let png_began = Instant::now();
-                        let result = image::save_buffer(&path, &rgba, pixels.size[0] as u32,
+                        let result = image::save_buffer(&path, rgba, pixels.size[0] as u32,
                             pixels.size[1] as u32, image::ColorType::Rgba8);
                         *timing.lock().unwrap() = serde_json::json!({"requested_app_ms":app_elapsed_ms,
                             "sample_number":120,"worker":worker,"complete":true,
@@ -303,8 +317,10 @@ impl ScrollBenchmark {
             "list_jpeg_preview_mode":if self.experimental_jpeg_direct && !self.legacy_jpeg_preview {"direct-clear"} else {"progressive"},
             "warmup_seconds":10, "requested_seconds":self.duration.as_secs_f64(),
             "interval_p50_ms":percentile(0.5),"interval_p95_ms":percentile(0.95),"interval_p99_ms":percentile(0.99),
+            "texture_evictions":{"total":self.eviction_count,"peak_per_poll":self.eviction_peak,
+                "polls_above_three":self.eviction_bursts},
             "samples":self.samples,
-            "screenshot_encoding_mode":if self.screenshot_worker {"one-shot-diagnostic-worker"} else {"legacy-ui-callback"},
+            "screenshot_encoding_mode":if self.skip_screenshot {"disabled-diagnostic"} else if self.screenshot_worker {"one-shot-diagnostic-worker"} else {"legacy-ui-callback"},
             "screenshot_timing":*self.screenshot_timing.lock().unwrap(),
         });
         if let Some(parent) = self.output.parent() {

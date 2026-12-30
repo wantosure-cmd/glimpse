@@ -1,10 +1,22 @@
 //! Native browser UI. Expensive enumeration, decode, sort, and layout live in workers.
+#[path = "browser_tree_rows.rs"]
+mod tree_rows;
 #[path = "browser_animation_smoke.rs"]
 mod animation_smoke;
 #[path = "browser_components.rs"]
 mod components;
 #[path = "browser_controls.rs"]
 mod controls;
+#[path = "browser_gestures.rs"]
+mod gestures;
+#[path = "browser_gesture_smoke.rs"]
+mod gesture_smoke;
+#[path = "browser_daily_smoke.rs"]
+mod daily_smoke;
+#[path = "browser_video_switch_smoke.rs"]
+mod video_switch_smoke;
+#[path = "browser_transport_smoke.rs"]
+mod transport_smoke;
 #[path = "browser_design_smoke.rs"]
 mod design_smoke;
 #[path = "browser_detail_smoke.rs"]
@@ -54,6 +66,12 @@ mod presentation_ui;
 mod preview_failures;
 #[path = "browser_rotate.rs"]
 mod rotate_ui;
+#[path="browser_actions.rs"]
+mod actions;
+#[path="browser_cache.rs"]
+mod cache_panel;
+#[path="browser_scrub.rs"]
+mod scrub;
 #[path = "browser_seek_benchmark.rs"]
 mod seek_benchmark;
 #[path = "browser_subtitles.rs"]
@@ -94,6 +112,43 @@ mod icons;
 mod workspace_ui;
 
 type Proc = Arc<dyn Fn(&std::ffi::CStr) -> *const std::ffi::c_void + Send + Sync>;
+struct ThumbnailKey {
+    path: PathBuf,
+    version: Fingerprint,
+    kind: MediaKind,
+    bucket: u32,
+    key: String,
+}
+
+impl ThumbnailKey {
+    // Full-frame list and filmstrip requests share the same bounded map.
+    // Never use this shortcut for a cropped region or an idle request key.
+    fn resolve(cache: &mut HashMap<(MediaId, u32), Self>, record: &MediaRecord, bucket: u32) -> String {
+        let id = (record.id, bucket);
+        if let Some(entry) = cache.get(&id).filter(|e| e.matches(record, bucket)) {
+            return entry.key.clone();
+        }
+        let key = ThumbJob::file_key(&record.file, bucket, None);
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(id, Self {
+            path: record.file.path.clone(),
+            version: record.file.fingerprint.clone(),
+            kind: record.file.kind,
+            bucket,
+            key: key.clone(),
+        });
+        key
+    }
+
+    fn matches(&self, record: &MediaRecord, bucket: u32) -> bool {
+        self.bucket == bucket && self.kind == record.file.kind
+            && self.version == record.file.fingerprint
+            && self.path.as_os_str() == record.file.path.as_os_str()
+    }
+}
+
 struct TextureEntry {
     texture: egui::TextureHandle,
     bytes: usize,
@@ -149,14 +204,13 @@ fn viewport_geometry_requests(
     let visible = |row: &&media_browser::layout::SizingRow| {
         row.rect.bottom() >= top && probe_top(row) <= bottom
     };
-    let near = layout.sizing_rows.iter().filter(|row| {
+    let rows = layout.sizing_in(top - (bottom - top), bottom + (bottom - top));
+    let near = rows.iter().filter(|row| {
         !visible(row)
             && row.rect.bottom() >= top - (bottom - top)
             && probe_top(row) <= bottom + (bottom - top)
     });
-    layout
-        .sizing_rows
-        .iter()
+    rows.iter()
         .filter(visible)
         .map(|row| (row, 2))
         .chain(near.map(|row| (row, 4)))
@@ -175,12 +229,23 @@ fn trim_inactive_list_textures(
     trim_inactive_list_textures_with_policy(textures, bytes, frame, false)
 }
 
+// Reserve space for soft previews and uploads already in flight. Never let a
+// full viewport of offscreen requests cycle through the 16 MiB inactive pool.
+fn prefetch_slots(bucket: u32, visible_bytes: usize) -> usize {
+    let spare = (128usize * 1024 * 1024).saturating_sub(visible_bytes);
+    let budget = spare.min(16 * 1024 * 1024).saturating_sub(1024 * 1024);
+    budget / (4 * (bucket as usize).pow(2) + 4 * 64 * 64)
+}
+
 fn trim_inactive_list_textures_with_policy(
     textures: &mut HashMap<String, TextureEntry>,
-    mut bytes: usize,
+    bytes: usize,
     frame: u64,
     compact_retention: bool,
 ) -> usize {
+    if bytes <= 32 * 1024 * 1024 {
+        return bytes;
+    }
     // Keep current/previous-frame handles, including newly uploaded prefetch.
     // A complete UI frame also lets the request deduplicator observe cache hits
     // before an inactive entry can be retired and requested again.
@@ -199,18 +264,48 @@ fn trim_inactive_list_textures_with_policy(
             .saturating_mul(2)
             .clamp(32 * 1024 * 1024, 256 * 1024 * 1024)
     };
-    while bytes > list_budget {
-        let Some(key) = textures
-            .iter()
-            .filter(|(_, entry)| entry.last_frame < recent_frame)
+    if hot_bytes == bytes {
+        return bytes;
+    }
+    trim_textures_to_budget(textures, bytes, list_budget, |entry| entry.last_frame < recent_frame)
+}
+
+// Small overages normally evict just one handle. For bursts preserve the
+// original iteration order among equally old entries by sorting stably.
+fn trim_textures_to_budget(
+    textures: &mut HashMap<String, TextureEntry>,
+    mut bytes: usize,
+    budget: usize,
+    eligible: impl Fn(&TextureEntry) -> bool,
+) -> usize {
+    if bytes <= budget {
+        return bytes;
+    }
+    for _ in 0..3 {
+        let Some((key, entry)) = textures.iter()
+            .filter(|(_, entry)| eligible(entry))
             .min_by_key(|(_, entry)| entry.last_frame)
-            .map(|(key, _)| key.clone())
-        else {
-            break;
-        };
-        if let Some(entry) = textures.remove(&key) {
-            bytes = bytes.saturating_sub(entry.bytes);
+        else { return bytes; };
+        bytes = bytes.saturating_sub(entry.bytes);
+        textures.remove(&key.clone());
+        if bytes <= budget {
+            return bytes;
         }
+    }
+    let mut candidates: Vec<_> = textures.iter()
+        .filter(|(_, entry)| eligible(entry))
+        .collect();
+    candidates.sort_by_key(|(_, entry)| entry.last_frame);
+    let mut victims = Vec::new();
+    for (key, entry) in candidates {
+        bytes = bytes.saturating_sub(entry.bytes);
+        victims.push(key.clone());
+        if bytes <= budget {
+            break;
+        }
+    }
+    for key in victims {
+        textures.remove(&key);
     }
     bytes
 }
@@ -253,11 +348,13 @@ struct Config {
     video_end_action: VideoEndAction,
     settings: ViewSettings,
     shortcuts: media_browser::shortcuts::DetailShortcuts,
+    gestures: gestures::GesturePreferences,
     target_width: f32,
     pinned: bool,
     last_root: Option<PathBuf>,
     volume: f32,
     muted: bool,
+    playback_speed: f64,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -271,17 +368,29 @@ impl Default for Config {
             subtitles: Default::default(),
             video_end_action: VideoEndAction::default(),
             shortcuts: Default::default(),
+            gestures: Default::default(),
             settings: ViewSettings::default(),
             target_width: 260.,
             pinned: false,
             last_root: None,
             volume: 70.,
             muted: false,
+            playback_speed: 1.,
         }
     }
 }
 
 pub struct Browser {
+    actions: actions::State,
+    preview: scrub::Preview,
+    gesture_smoke: Option<gesture_smoke::GestureSmoke>,
+    gesture_state: gestures::GestureState,
+    native_chrome: crate::platform::NativeWindowMetrics,
+    volume_regions: Vec<Rect>,
+    volume_changed_at: Option<Instant>,
+    daily_smoke: Option<daily_smoke::DailySmoke>,
+    video_switch_smoke: Option<video_switch_smoke::VideoSwitchSmoke>,
+    transport_smoke: Option<transport_smoke::TransportSmoke>,
     loading: loading_ui::LoadingState,
     loading_smoke: Option<loading_smoke::LoadingSmoke>,
     auto_fold_empty: bool,
@@ -320,8 +429,6 @@ pub struct Browser {
     progressive_preview_paints: u64,
     folder_smoke: Option<folders::FolderSmoke>,
     selected_folders: HashSet<PathBuf>,
-    pending_folders: Option<folders::PendingFolders>,
-    folder_prepare: Option<folders::FolderPreparation>,
     shell_state: Option<bool>,
     shell_result: Option<std::sync::mpsc::Receiver<Result<bool, String>>>,
     video_prefetch: media_browser::video_prefetch::VideoPrefetch,
@@ -334,6 +441,7 @@ pub struct Browser {
     presentation: presentation_ui::Presentation,
     edit_smoke: Option<edit_smoke::EditSmoke>,
     shortcuts: media_browser::shortcuts::DetailShortcuts,
+    gestures: gestures::GesturePreferences,
     rotation: Option<rotate_ui::RotationOperation>,
     rotation_ids: HashSet<MediaId>,
     rotation_message: Option<String>,
@@ -378,11 +486,13 @@ pub struct Browser {
     restore_flight: bool,
     volume: f32,
     muted: bool,
+    playback_speed: f64,
     hover_candidate: Option<(MediaId, Instant)>,
     preview_active: Option<MediaId>,
     preview_idle: Option<Instant>,
     hovered_video: Option<MediaId>,
     video_region: Option<(MediaId, Rect)>,
+    video_retry_button: Option<(MediaId, Rect)>,
     image_region: Option<Rect>,
     video_exclusion: Option<Rect>,
     routed_zoom: f32,
@@ -412,6 +522,7 @@ pub struct Browser {
     snapshot: Option<Arc<LibrarySnapshot>>,
     prepared: Option<Arc<Prepared>>,
     sidebar: Option<Arc<LibrarySnapshot>>,
+    tree_rows: Option<tree_rows::Filtered>,
     tree_collapsed: HashSet<PathBuf>,
     generation: u64,
     revision: u64,
@@ -429,16 +540,21 @@ pub struct Browser {
     hidden_pause: Option<(MediaId, bool)>,
     root_text: String,
     path_editing: bool,
+    focus_path: bool,
     detail_open_frame: u64,
+    detail_backward: bool,
     selection_anchor: Option<MediaId>,
     preview_controls_rect: Option<Rect>,
     preview_seek_rect: Option<Rect>,
+    preview_volume_rect: Option<Rect>,
     preview_size_rect: Option<Rect>,
     status: String,
     scroll_y: f32,
     viewport_height: f32,
     scroll_override: Option<f32>,
     pending_anchor: Option<ScrollAnchor>,
+    list_still_since: Instant,
+    thumbnail_keys: HashMap<(MediaId, u32), ThumbnailKey>,
     textures: HashMap<String, TextureEntry>,
     texture_bytes: usize,
     frame: u64,
@@ -462,6 +578,8 @@ pub struct Browser {
     edge_since: Option<Instant>,
     outside_since: Option<Instant>,
     data_dir: PathBuf,
+    cache_panel: cache_panel::Panel,
+    storage: media_browser::storage::Storage,
     initial_root: Option<PathBuf>,
     initial_open: Option<(PathBuf, u64)>,
     first_frame: bool,
@@ -487,22 +605,38 @@ pub(crate) struct StartupLibrary {
     root: Option<PathBuf>,
     library: LibraryService,
     generation: Option<u64>,
+    watcher: media_browser::watch::WatchService,
+    watch_epoch: u64,
     repaint: std::sync::Arc<std::sync::Mutex<Option<egui::Context>>>,
 }
 impl StartupLibrary {
-    pub(crate) fn start(args: &[String]) -> Self {
-        let (data_dir, config, root) = startup_config(args);
+    pub(crate) fn should_overlap(args: &[String], cache: &Path) -> bool {
+        args.iter().any(|s| s == "--startup-overlap-library")
+            || (!args.iter().any(|s| s == "--startup-serial-library")
+                && (cache.join("index.sqlite").is_file()
+                    || args.windows(2).any(|pair| pair[0] == "--open" && !pair[1].is_empty())))
+    }
+
+    pub(crate) fn start(args: &[String], storage: &media_browser::storage::Storage) -> Self {
+        let (data_dir, config, root) = startup_config(args, &storage.profile);
         let repaint = std::sync::Arc::new(std::sync::Mutex::new(None::<egui::Context>));
         let wake = repaint.clone();
         let library = LibraryService::new_recovering_excluding(
-            data_dir.join("index.sqlite"),
-            vec![data_dir.clone()],
+            storage.cache.join("index.sqlite"),
+            storage.exclusions(),
             move || {
                 if let Some(ctx) = wake.lock().unwrap().as_ref() {
                     ctx.request_repaint();
                 }
             },
         );
+        // Queue monitoring before the early scan. Adopt its epoch at navigation
+        // instead of restarting the watcher and losing changes during GL setup.
+        let wake = repaint.clone();
+        let watcher = media_browser::watch::WatchService::new(move || {
+            if let Some(ctx) = wake.lock().unwrap().as_ref() { ctx.request_repaint(); }
+        });
+        let watch_epoch = root.as_ref().map_or(0, |path| watcher.open(path, &storage.cache));
         let generation = root.as_ref().map(|path| library.open(path));
         crate::startup_trace::mark("startup_library_open_queued");
         Self {
@@ -511,19 +645,19 @@ impl StartupLibrary {
             root,
             library,
             generation,
+            watcher,
+            watch_epoch,
             repaint,
         }
     }
 }
-fn startup_config(args: &[String]) -> (PathBuf, Config, Option<PathBuf>) {
+fn startup_config(args: &[String], profile: &Path) -> (PathBuf, Config, Option<PathBuf>) {
     let argument = |key: &str| {
         args.iter()
             .position(|s| s == key)
             .and_then(|i| args.get(i + 1))
     };
-    let data_dir = argument("--data-dir")
-        .map(PathBuf::from)
-        .unwrap_or_else(default_data_dir);
+    let data_dir = profile.to_owned();
     let mut config = std::fs::read(data_dir.join("settings.json"))
         .ok()
         .filter(|b| b.len() < 256 * 1024)
@@ -543,6 +677,7 @@ impl Browser {
         args: Vec<String>,
         started: Instant,
         startup: Option<StartupLibrary>,
+        storage: media_browser::storage::Storage,
     ) -> Self {
         crate::startup_trace::mark("browser_new_entry");
         cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
@@ -555,7 +690,7 @@ impl Browser {
                 .and_then(|i| args.get(i + 1))
                 .cloned()
         };
-        let (data_dir, config, initial_root, library, initial_open) = if let Some(startup) = startup
+        let (data_dir, config, initial_root, library, initial_open, watcher, watch_epoch) = if let Some(startup) = startup
         {
             *startup.repaint.lock().unwrap() = Some(cc.egui_ctx.clone());
             let initial_open = startup.root.clone().zip(startup.generation);
@@ -565,36 +700,42 @@ impl Browser {
                 startup.root,
                 startup.library,
                 initial_open,
+                startup.watcher,
+                startup.watch_epoch,
             )
         } else {
-            let (data_dir, config, root) = startup_config(&args);
+            let (data_dir, config, root) = startup_config(&args, &storage.profile);
             let ctx = cc.egui_ctx.clone();
             let library = LibraryService::new_recovering_excluding(
-                data_dir.join("index.sqlite"),
-                vec![data_dir.clone()],
+                storage.cache.join("index.sqlite"),
+                storage.exclusions(),
                 move || ctx.request_repaint(),
             );
-            (data_dir, config, root, library, None)
+            let ctx = cc.egui_ctx.clone();
+            let watcher = media_browser::watch::WatchService::new(move || ctx.request_repaint());
+            (data_dir, config, root, library, None, watcher, 0)
         };
         media_browser::ui_text::set_english(config.language == "en");
         crate::startup_trace::mark("browser_config_loaded");
         crate::startup_trace::mark("browser_library_started");
         let ctx = cc.egui_ctx.clone();
-        let watcher = media_browser::watch::WatchService::new(move || ctx.request_repaint());
-        let ctx = cc.egui_ctx.clone();
         let preparer = PrepareService::new_with_group_index(
             move || ctx.request_repaint(),
             !args.iter().any(|s| s == "--prepare-legacy-completed-cache"),
-            args.iter().any(|s| s == "--prepare-cached-sort-keys"),
+            !args.iter().any(|s| s == "--prepare-legacy-sort-keys"),
             !args.iter().any(|s| s == "--prepare-legacy-group-index"),
         );
         let ctx = cc.egui_ctx.clone();
         let thumbnails =
-            ThumbnailService::new(data_dir.join("thumbnails"), move || ctx.request_repaint());
+            ThumbnailService::new(storage.cache.join("thumbnails"), move || ctx.request_repaint());
+        thumbnails.set_budget(storage.limit_mib * 1048576, false);
         let trash_ctx = cc.egui_ctx.clone();
         crate::startup_trace::mark("browser_workers_started");
         Self {
             features: features::Features::new(&data_dir),
+            daily_smoke: argument("--daily-smoke").map(|p| daily_smoke::DailySmoke::new(PathBuf::from(p), args.iter().any(|s|s=="--daily-restart"), args.iter().any(|s|s=="--daily-scan-exit"))),
+            video_switch_smoke: argument("--video-switch-smoke").map(|p| video_switch_smoke::VideoSwitchSmoke::new(PathBuf::from(p), argument("--switch-sources").map(PathBuf::from))),
+            transport_smoke: argument("--transport-smoke").map(|p| transport_smoke::TransportSmoke::new(PathBuf::from(p),args.iter().any(|a|a=="--transport-restart"))),
             features_smoke: argument("--features-smoke")
                 .map(|p| features_smoke::FeaturesSmoke::new(PathBuf::from(p))),
             language: config.language,
@@ -616,6 +757,12 @@ impl Browser {
                     })
                 }),
             shortcuts: config.shortcuts,
+            gestures: config.gestures,
+            gesture_smoke: argument("--gesture-smoke").map(PathBuf::from).map(gesture_smoke::GestureSmoke::new),
+            gesture_state: Default::default(),
+            native_chrome: crate::platform::NativeWindowMetrics::new(cc),
+            volume_regions: Vec::new(),
+            volume_changed_at: None,
             rotation: None,
             rotation_ids: HashSet::new(),
             rotation_message: None,
@@ -686,6 +833,8 @@ impl Browser {
             seek_flight: None,
             player_media: None,
             positions: HashMap::new(),
+            actions: Default::default(),
+            preview: Default::default(),
             resume_pending: None,
             resume_starting: false,
             resume_pause_override: None,
@@ -696,6 +845,7 @@ impl Browser {
                 70.
             },
             muted: config.muted,
+            playback_speed: media_browser::shortcuts::normalized_speed(config.playback_speed),
             video_prefetch: Default::default(),
             subtitles: {
                 let mut s = config.subtitles;
@@ -709,6 +859,7 @@ impl Browser {
             preview_idle: None,
             hovered_video: None,
             video_region: None,
+            video_retry_button: None,
             image_region: None,
             video_exclusion: None,
             routed_zoom: 0.,
@@ -720,7 +871,7 @@ impl Browser {
             ctx: cc.egui_ctx.clone(),
             library,
             watcher,
-            watch_epoch: 0,
+            watch_epoch,
             watch_root: None,
             watch_source_root: None,
             watch_warning: None,
@@ -741,6 +892,7 @@ impl Browser {
             snapshot: None,
             prepared: None,
             sidebar: None,
+            tree_rows: None,
             tree_collapsed: HashSet::new(),
             auto_fold_empty: config.auto_fold_empty,
             automatic_collapsed: Arc::new(HashSet::new()),
@@ -785,10 +937,13 @@ impl Browser {
             deferred_detail: None,
             hidden_pause: None,
             path_editing: false,
+            focus_path: false,
             detail_open_frame: 0,
+            detail_backward: false,
             selection_anchor: None,
             preview_controls_rect: None,
             preview_seek_rect: None,
+            preview_volume_rect: None,
             preview_size_rect: None,
             root_text: initial_root
                 .as_ref()
@@ -840,10 +995,10 @@ impl Browser {
                     .with_preview_only(args.iter().any(|a| a == "--progressive-preview-only"))
             }),
             selected_folders: HashSet::new(),
-            pending_folders: None,
-            folder_prepare: None,
             shell_state: None,
             shell_result: None,
+            list_still_since: Instant::now(),
+            thumbnail_keys: HashMap::new(),
             textures: HashMap::new(),
             texture_bytes: 0,
             frame: 0,
@@ -872,6 +1027,8 @@ impl Browser {
             edge_since: None,
             outside_since: None,
             data_dir,
+            cache_panel: Default::default(),
+            storage,
             initial_root,
             initial_open,
             first_frame: true,
@@ -954,25 +1111,30 @@ impl Browser {
         } else {
             None
         };
-        self.generation = self
+        let initial = self
             .initial_open
             .take()
             .filter(|(root, _)| root == &state.root && tree_root.is_none())
-            .map(|(_, generation)| generation)
-            .unwrap_or_else(|| self.library.open_view(&state.root, tree_root.as_deref()));
+            .map(|(_, generation)| generation);
+        self.generation = initial.unwrap_or_else(|| self.library.open_view(&state.root, tree_root.as_deref()));
         let watched = tree_root.unwrap_or_else(|| state.root.clone());
-        self.watch_epoch = self.watcher.open(&watched, &self.data_dir);
+        if initial.is_none() {
+            self.watch_epoch = self.watcher.open(&watched, &self.storage.cache);
+        }
         self.watch_source_root = Some(watched);
         self.watch_root = Some(state.root.clone());
         self.watch_warning = None;
         self.refresh_pending = false;
         self.scan_busy = true;
         self.root_text = display_path(&state.root);
+        self.list_still_since = Instant::now();
+        self.thumbnail_keys.clear();
         self.scroll_y = 0.;
         self.scroll_override = Some(0.);
         self.status = media_browser::ui_text!(msg_06defd29f465).into();
         if !preserve_tree {
             self.sidebar = None;
+            self.tree_rows = None;
             self.tree_collapsed.clear();
             self.tree_auto_expanded.clear();
             self.folder_resume_anchors.clear();
@@ -1014,18 +1176,11 @@ impl Browser {
         if let Some(snapshot) = &self.snapshot {
             self.revision += 1;
             self.preparer.submit(PrepareRequest {
+                tree: self.sidebar.clone(),
+                hidden: self.trash_visibility(),
                 revision: self.revision,
-                snapshot: {
-                    if self.features.only_favorites {
-                        let mut filtered = (**snapshot).clone();
-                        filtered
-                            .files
-                            .retain(|m| self.features.favorites.paths.contains(&m.file.path));
-                        Arc::new(filtered)
-                    } else {
-                        snapshot.clone()
-                    }
-                },
+                snapshot: snapshot.clone(),
+                favorites: self.features.only_favorites.then(|| self.features.favorites.clone()),
                 settings: self.settings.clone(),
                 collapsed: self.collapsed.clone(),
                 auto_fold_empty: self.auto_fold_empty,
@@ -1047,17 +1202,23 @@ impl Browser {
             self.last_width = width;
         }
     }
+    fn thumbnail_record(&self, job: &ThumbJob) -> Option<&MediaRecord> {
+        if job.generation != self.generation { return None; }
+        let snapshot = self.snapshot.as_ref()?;
+        // Preparation may lag the newest scan. Check the slot in the live snapshot,
+        // never accept a stale record just because the previous index contains it.
+        let record = self.prepared.as_ref()
+            .and_then(|p| p.lookup.get(&job.id))
+            .and_then(|&slot| snapshot.files.get(slot))
+            .filter(|r| r.id == job.id)
+            .or_else(|| snapshot.files.iter().find(|r| r.id == job.id))?;
+        (record.file.fingerprint == job.file.fingerprint && record.file.path == job.file.path)
+            .then_some(record)
+    }
+
     fn apply_thumbnail_metadata(&mut self, job: &ThumbJob, meta: &crate::thumbnails::ThumbMeta) {
-        if job.generation != self.generation {
-            return;
-        }
-        let Some(record) = self.snapshot.as_ref().and_then(|snapshot| {
-            snapshot.files.iter().find(|record| {
-                record.id == job.id && record.file.fingerprint == job.file.fingerprint
-            })
-        }) else {
-            return;
-        };
+        let Some(record) = self.thumbnail_record(job) else { return };
+        let needs_dimensions = record.width.zip(record.height).is_none();
         let duration = meta.duration_ms.or(record.duration_ms);
         if meta.animated {
             self.animated_images
@@ -1065,7 +1226,7 @@ impl Browser {
         } else {
             self.animated_images.remove(&job.id);
         }
-        if record.width.zip(record.height).is_none() && meta.width > 0 && meta.height > 0 {
+        if needs_dimensions && meta.width > 0 && meta.height > 0 {
             // Scheduling acknowledgement only: drawing/layout still wait for
             // the authoritative index snapshot and its stable geometry.
             self.dimension_hints
@@ -1118,7 +1279,7 @@ impl Browser {
         });
         let pending_geometry = self.prepared.as_ref().map_or(0, |p| {
             p.layout
-                .sizing_rows
+                .sizing_in(self.scroll_y, self.scroll_y + self.viewport_height)
                 .iter()
                 .filter(|r| {
                     r.rect.bottom() >= self.scroll_y
@@ -1146,10 +1307,12 @@ impl Browser {
             match event {
                 LibraryEvent::Tree(tree) if tree.generation == self.generation => {
                     if self.watch_source_root.as_ref() != Some(&tree.root) {
-                        self.watch_epoch = self.watcher.open(&tree.root, &self.data_dir);
+                        self.watch_epoch = self.watcher.open(&tree.root, &self.storage.cache);
                         self.watch_source_root = Some(tree.root.clone());
                     }
                     self.sidebar = Some(tree);
+                    self.prepare_dirty = true;
+                    self.prepare_after = Instant::now();
                 }
                 LibraryEvent::Snapshot(snapshot) if snapshot.generation == self.generation => {
                     if self.visit_pending {
@@ -1326,14 +1489,7 @@ impl Browser {
             let Some(event) = self.thumbnails.poll_metadata_result() else {
                 break;
             };
-            if event.job.generation != self.generation
-                || !self.snapshot.as_ref().is_some_and(|snapshot| {
-                    snapshot.files.iter().any(|record| {
-                        record.id == event.job.id
-                            && record.file.fingerprint == event.job.file.fingerprint
-                    })
-                })
-            {
+            if event.result.is_err() && self.thumbnail_record(&event.job).is_none() {
                 continue;
             }
             match event.result {
@@ -1358,7 +1514,18 @@ impl Browser {
         let upload_began = Instant::now();
         let mut uploaded_this_frame = 0;
         let mut extra_upload_bytes = 0usize;
-        for slot in 0..4 {
+        // Drain small ready thumbnails faster on the opening viewport.
+        // Allow up to six additional small images only at rest, with
+        // frame-time feedback. Keep the same 2 ms deadline and GPU cap.
+        let burst = self.scroll_y == 0. && self.preview_active.is_none()
+            && self.detail.is_none() && self.visible_videos.is_empty()
+            && self.list_animations.entries.is_empty() && !self.list_regions.is_empty()
+            && self.texture_bytes < 128 * 1024 * 1024
+            && ctx.input(|i| i.unstable_dt <= 0.018 && !i.raw.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. }))
+                && i.smooth_scroll_delta == Vec2::ZERO && !i.pointer.any_down());
+        let extra_limit = if burst { 4usize } else { 2usize } * 1024 * 1024;
+        let slots = if self.scroll_y == 0. && self.preview_active.is_none() { 8 } else { 4 };
+        for slot in 0..slots {
             let event = if slot < 2 {
                 self.thumbnails.poll()
             } else {
@@ -1369,7 +1536,7 @@ impl Browser {
                             .texture_bytes()
                             .saturating_add(self.list_animations.texture_bytes()),
                 );
-                let remaining = (2usize * 1024 * 1024)
+                let remaining = extra_limit
                     .saturating_sub(extra_upload_bytes)
                     .min(headroom);
                 if !self.adaptive_photo_uploads
@@ -1382,7 +1549,7 @@ impl Browser {
                 }
                 self.thumbnails.poll_visible_list_pixels(
                     remaining,
-                    self.adaptive_video_posters,
+                    self.adaptive_video_posters && !burst,
                     |id| self.list_regions.contains_key(&id),
                 )
             };
@@ -1390,15 +1557,7 @@ impl Browser {
                 break;
             };
             thumbnail_results_processed += 1;
-            if event.job.generation != self.generation {
-                continue;
-            }
-            let valid = self.snapshot.as_ref().is_some_and(|s| {
-                s.files.iter().any(|m| {
-                    m.id == event.job.id && m.file.fingerprint == event.job.file.fingerprint
-                })
-            });
-            if !valid {
+            if self.thumbnail_record(&event.job).is_none() {
                 continue;
             }
             match event.result {
@@ -1407,11 +1566,7 @@ impl Browser {
                         self.apply_thumbnail_metadata(&event.job, &pixels.meta);
                         continue;
                     }
-                    let size = [
-                        pixels.image.width() as usize,
-                        pixels.image.height() as usize,
-                    ];
-                    let bytes = pixels.image.as_raw().len();
+                    let bytes = pixels.image.bytes();
                     uploaded_this_frame += 1;
                     if slot >= 2 {
                         extra_upload_bytes += bytes;
@@ -1420,8 +1575,7 @@ impl Browser {
                             self.extra_video_posters += 1;
                         }
                     }
-                    let image =
-                        egui::ColorImage::from_rgba_unmultiplied(size, pixels.image.as_raw());
+                    let image = pixels.image.into_color();
                     let texture = ctx.load_texture(&event.key, image, egui::TextureOptions::LINEAR);
                     if let Some(old) = self.textures.insert(
                         event.key,
@@ -1470,6 +1624,7 @@ impl Browser {
         if thumbnail_results_processed >= 2 {
             ctx.request_repaint();
         }
+        let before_trim = self.textures.len();
         if self.detail.is_none() {
             self.texture_bytes = trim_inactive_list_textures_with_policy(
                 &mut self.textures,
@@ -1478,24 +1633,14 @@ impl Browser {
                 self.adaptive_photo_uploads && self.compact_list_retention,
             );
         }
-        while self.texture_bytes
-            + self
-                .animation
-                .texture_bytes()
-                .saturating_add(self.list_animations.texture_bytes())
-            > 256 * 1024 * 1024
-        {
-            let Some(key) = self
-                .textures
-                .iter()
-                .min_by_key(|(_, e)| e.last_frame)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            if let Some(entry) = self.textures.remove(&key) {
-                self.texture_bytes = self.texture_bytes.saturating_sub(entry.bytes);
-            }
+        let animation_bytes = self.animation.texture_bytes()
+            .saturating_add(self.list_animations.texture_bytes());
+        let remaining = (256usize * 1024 * 1024).saturating_sub(animation_bytes);
+        self.texture_bytes = trim_textures_to_budget(
+            &mut self.textures, self.texture_bytes, remaining, |_| true,
+        );
+        if let Some(benchmark) = &mut self.benchmark {
+            benchmark.record_eviction(before_trim - self.textures.len());
         }
     }
     fn job(&self, record: &MediaRecord, bucket: u32, priority: u8) -> ThumbJob {
@@ -1538,10 +1683,10 @@ impl Browser {
         if self.trash_releasing() || self.trash_blocks_media(id) || self.rotation.is_some() {
             return;
         }
-        if !self.prepared.as_ref().is_some_and(|p| p.lookup.get(&id)
-            .is_some_and(|i| p.snapshot.files[*i].file.kind == MediaKind::Video)) {
-            self.exit_video_fullscreen();
-        }
+        // Follow view order, including descending sorts and filtered sequences.
+        self.detail_backward = self.detail.as_ref().zip(self.prepared.as_ref())
+            .and_then(|(v, p)| p.position(v.id).zip(p.position(id)))
+            .is_some_and(|(from, to)| to < from);
         if self.detail.is_none() {
             self.begin_media_motion(id, false);
         } else {
@@ -1549,11 +1694,11 @@ impl Browser {
         }
         self.ctx
             .send_viewport_cmd(egui::ViewportCommand::Decorations(false));
-        self.video_prefetch.cancel();
         if self
             .ctx
             .input(|i| i.viewport().minimized == Some(true) || i.viewport().occluded == Some(true))
         {
+            self.video_prefetch.cancel();
             self.deferred_detail = Some(id);
             self.detail = Some(Viewer {
                 id,
@@ -1597,6 +1742,7 @@ impl Browser {
                 }
             }
             if record.file.kind == MediaKind::Video {
+                self.video_prefetch.cancel();
                 let result = self.activate_video(&record, true);
                 if let Err(error) = result {
                     self.status = error;
@@ -1610,6 +1756,7 @@ impl Browser {
         }
     }
     fn close_detail(&mut self) {
+        self.preview = Default::default();
         self.exit_video_fullscreen();
         self.presentation.mode = presentation_ui::Mode::Manual;
         self.presentation.playing = false;
@@ -1660,24 +1807,47 @@ impl Browser {
         }
     }
     fn paint_video(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        if let Some((_, error)) = self
-            .player_media
-            .and_then(|id| self.playback_errors.get(&id))
-        {
+        let displayed_id = self.video_region.map(|(id, _)| id).or(self.player_media);
+        let error = displayed_id.and_then(|id| self.playback_errors.get(&id)
+            .map(|(_, error)| (id, error.clone())));
+        if let Some((id, error)) = error {
             ui.painter().rect_filled(rect, 0., Color32::BLACK);
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                error,
-                egui::FontId::proportional(16.),
-                modern_ui::DANGER,
-            );
+            let width = (rect.width() - 32.).clamp(40., 560.);
+            let panel = Rect::from_min_size(egui::pos2(rect.center().x - width * 0.5,
+                (rect.center().y - 66.).max(rect.top())), egui::vec2(width, 260.));
+            let mut error_ui = ui.new_child(egui::UiBuilder::new().id_salt(("video-error", id))
+                .max_rect(panel).layout(egui::Layout::top_down(egui::Align::Center)));
+            error_ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+            error_ui.spacing_mut().item_spacing.y = 10.;
+            error_ui.label(egui::RichText::new(media_browser::ui_text!(msg_981ed5de50ac))
+                .size(20.).color(modern_ui::DANGER));
+            let hint = if self.player.is_none() { media_browser::ui_text!(video_player_start_hint) }
+                else { media_browser::ui_text!(video_play_failed_hint) };
+            error_ui.add(egui::Label::new(egui::RichText::new(hint).color(modern_ui::MUTED)).wrap());
+            let retry = error_ui.add_sized(egui::vec2(112., 28.),
+                egui::Button::new(media_browser::ui_text!(msg_b8784c8dd563)));
+            error_ui.collapsing(media_browser::ui_text!(video_error_details), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(error).small().color(modern_ui::MUTED)).wrap());
+            });
+            self.control_regions.push(error_ui.min_rect().intersect(rect));
+            self.control_regions.push(retry.rect);
+            self.control_focused |= retry.has_focus();
+            self.video_retry_button = Some((id, retry.rect));
+            if retry.clicked() {
+                let record = self.prepared.as_ref().and_then(|p|p.lookup.get(&id)
+                    .map(|index|p.snapshot.files[*index].clone()));
+                if let Some(record) = record {
+                    let detail = self.detail.as_ref().is_some_and(|v|v.id == id);
+                    if let Err(error) = self.activate_video(&record, detail) { self.status = error; }
+                }
+            }
             return;
         }
         if let Some(player) = self.player.clone() {
-            let loading = !player.lock().unwrap().has_presented_frame()
-                || self.resume_pending.is_some()
-                || self.restore_flight;
+            let (loading, age) = {
+                let p = player.lock().unwrap();
+                (!p.has_presented_frame() || self.resume_pending.is_some() || self.restore_flight, p.load_age())
+            };
             // Draw only this source's versioned poster below the GPU callback.
             // The callback replaces it as soon as an actual new-source frame
             // exists; file-loaded/empty redraws must not flash a black FBO.
@@ -1715,36 +1885,24 @@ impl Browser {
                 })),
             });
             if loading {
-                let badge = Rect::from_center_size(rect.center(), egui::vec2(128., 30.));
-                ui.painter().rect_filled(badge, 5., Color32::from_black_alpha(160));
-                ui.painter().text(
-                    rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    media_browser::ui_text!(msg_13e5048c59b9),
-                    egui::FontId::proportional(15.),
-                    Color32::GRAY,
-                );
+                let bounds=rect.intersect(ui.clip_rect());
+                // Avoid flashing an overlay during a fast switch. Keep the poster visible.
+                if age < Duration::from_millis(150) {
+                    ui.ctx().request_repaint_after(Duration::from_millis(150) - age);
+                } else {
+                    modern_ui::playback_loading(ui, bounds);
+                }
             }
-            if let Some((id, text, since)) = &self.seek_notice {
+            if let Some((id, text, since)) = &self.seek_notice
+                && self.pending_trash.is_none() {
                 if Some(*id) == self.player_media && since.elapsed() < Duration::from_millis(1200) {
                     let visible = rect.intersect(ui.clip_rect());
                     if visible.width() < 40. || visible.height() < 46. {
                         return;
                     }
-                    let width = (visible.width() - 16.).clamp(16., 324.);
-                    let toast = Rect::from_min_size(
-                        visible.right_top() + egui::vec2(-width - 8., 8.),
-                        egui::vec2(width, 30.),
-                    );
                     let painter = ui.painter().with_clip_rect(visible);
-                    painter.rect_filled(toast, 5., Color32::from_black_alpha(210));
-                    painter.text(
-                        toast.center(),
-                        egui::Align2::CENTER_CENTER,
-                        text,
-                        egui::FontId::proportional(13.),
-                        Color32::WHITE,
-                    );
+                    modern_ui::paint_notice(&painter,visible,visible.right_top()+egui::vec2(-12.,12.),egui::Align2::RIGHT_TOP,text,
+                        if text.contains('%') {icons::Glyph::Volume} else {icons::Glyph::Right});
                     ui.ctx().request_repaint_after(
                         Duration::from_millis(1200).saturating_sub(since.elapsed()),
                     );
@@ -1764,13 +1922,16 @@ impl Browser {
             || (self.automatic_collapsed.contains(path) && !self.tree_auto_expanded.contains(path))
     }
     fn sidebar_contents(&mut self, ui: &mut egui::Ui) {
+        if let Some(smoke) = self.design_smoke.as_mut() { smoke.tree_regions.clear(); }
         self.places_sidebar(ui);
+        ui.add_space(5.);
+        ui.separator();
         ui.add_space(4.);
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(media_browser::ui_text!(msg_1bd55f256f49))
-                    .size(10.)
-                    .color(modern_ui::MUTED),
+                    .size(12.)
+                    .color(modern_ui::TEXT),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let pin = icons::icon_button(
@@ -1796,87 +1957,73 @@ impl Browser {
             });
         });
         ui.add_space(4.);
-        let Some(snapshot) = self.sidebar.clone() else {
+        let Some(prepared) = self.prepared.clone() else {
             ui.weak(media_browser::ui_text!(msg_e2882bdbe7bc));
             return;
         };
-        let parents: HashSet<_> = snapshot
-            .directories
-            .iter()
-            .filter_map(|d| d.parent.clone())
-            .collect();
-        let mut direct: HashMap<PathBuf, u64> = HashMap::new();
-        for d in &snapshot.directories {
-            if let Some(parent) = &d.parent {
-                *direct.entry(parent.clone()).or_default() += 1;
-            }
+        let tree = prepared.tree.clone();
+        let snapshot = &tree.snapshot;
+        let direct = &tree.children;
+        let current = self.folder_location_anchor.clone().or_else(|| self.sticky_paths.last().cloned()).or_else(|| self.watch_root.clone());
+        if let Some(path) = &self.watch_root {
+            ui.add(egui::Label::new(egui::RichText::new(display_path(path)).size(11.).color(modern_ui::MUTED))
+                .truncate()).on_hover_text(display_path(path));
         }
+        ui.add_space(6.);
         let stale = snapshot.generation != self.generation;
+        let filtered = self.filtered_tree_rows(&tree, current.as_deref());
+        let order = filtered.as_deref().unwrap_or(&tree.order);
+        let row_height = if self.workspace.appearance.compact { 40. } else { 46. };
+        ui.spacing_mut().item_spacing.y = 2.;
         egui::ScrollArea::vertical()
             .id_salt("glimpse-directory-tree")
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.;
-                for dir in &snapshot.directories {
-                    if dir
-                        .path
-                        .ancestors()
-                        .skip(1)
-                        .any(|p| self.tree_folder_collapsed(p))
-                    {
-                        continue;
-                    }
+            .show_rows(ui, row_height, order.len(), |ui, range| {
+                for &index in &order[range] {
+                    let dir = &snapshot.directories[index];
                     let depth = dir
                         .path
                         .strip_prefix(&snapshot.root)
                         .map(|p| p.components().count())
                         .unwrap_or(0);
-                    let indent = media_browser::layout::tree_indent(depth, ui.available_width());
+                    let indent = (depth as f32 * 16.).min((ui.available_width() - 110.).max(0.));
                     let (row, hover) = ui.allocate_exact_size(
-                        egui::vec2(
-                            ui.available_width(),
-                            if self.workspace.appearance.compact {
-                                35.
-                            } else {
-                                40.
-                            },
-                        ),
+                        egui::vec2(ui.available_width(), row_height),
                         egui::Sense::hover(),
                     );
-                    let chosen = self
-                        .folder_location_anchor
-                        .as_ref()
-                        .or(self.watch_root.as_ref())
-                        == Some(&dir.path);
+                    let chosen = current.as_ref() == Some(&dir.path);
                     if chosen || hover.hovered() {
                         ui.painter().rect_filled(
                             row,
                             6.,
                             if chosen {
-                                Color32::from_rgb(44, 40, 54)
+                                ui.visuals().selection.bg_fill
                             } else {
-                                modern_ui::SURFACE
+                                modern_ui::RAISED
                             },
                         );
                     }
+                    if chosen {
+                        ui.painter().rect_filled(Rect::from_min_size(row.min + egui::vec2(0., 8.), egui::vec2(3., row.height()-16.)), 2., ui.visuals().selection.stroke.color);
+                    }
                     for level in 0..depth {
-                        let x = row.left() + 6. + level as f32 * 8.;
+                        let x = row.left() + 8. + (level as f32 * 16.).min(indent);
                         ui.painter().line_segment(
                             [egui::pos2(x, row.top()), egui::pos2(x, row.bottom())],
-                            egui::Stroke::new(1., Color32::from_gray(48)),
+                            egui::Stroke::new(modern_ui::STROKE, modern_ui::BORDER),
                         );
                     }
                     let toggle = Rect::from_min_size(
                         row.min + egui::vec2(indent, 0.),
                         egui::vec2(20., row.height()),
                     );
-                    if parents.contains(&dir.path) {
+                    if direct.contains_key(&dir.path) {
                         icons::paint(
                             ui.painter(),
                             Rect::from_center_size(
-                                toggle.center() - egui::vec2(0., 8.),
+                                egui::pos2(toggle.center().x, row.top() + 13.),
                                 egui::vec2(16., 16.),
                             ),
-                            if self.tree_folder_collapsed(&dir.path) {
+                            if self.tree_folder_collapsed(&dir.path) && !current.as_ref().is_some_and(|c| c.starts_with(&dir.path)) {
                                 icons::Glyph::Right
                             } else {
                                 icons::Glyph::Down
@@ -1891,6 +2038,8 @@ impl Browser {
                             )
                             .clicked()
                         {
+                            self.tree_rows = None;
+                            ui.ctx().request_repaint();
                             if self.tree_folder_collapsed(&dir.path) {
                                 self.tree_collapsed.remove(&dir.path);
                                 self.tree_auto_expanded.insert(dir.path.clone());
@@ -1901,6 +2050,7 @@ impl Browser {
                         }
                     }
                     let hit = Rect::from_min_max(toggle.right_top(), row.right_bottom());
+                    if let Some(smoke) = self.design_smoke.as_mut() { smoke.tree_regions.insert(dir.path.clone(), hit); }
                     let response = ui.interact(
                         hit,
                         ui.scope_id().with(("tree-row", &dir.path)),
@@ -1919,8 +2069,12 @@ impl Browser {
                         .file_name()
                         .unwrap_or(dir.path.as_os_str())
                         .to_string_lossy();
+                    let folder_icon = Rect::from_center_size(hit.left_center()+egui::vec2(10.,0.),egui::Vec2::splat(16.));
+                    icons::paint(ui.painter(), folder_icon, icons::Glyph::Folder,
+                        if chosen { ui.visuals().selection.stroke.color } else { modern_ui::MUTED });
+                    let hit = Rect::from_min_max(hit.min + egui::vec2(23.,0.), hit.max);
                     let galley =
-                        egui::WidgetText::from(egui::RichText::new(name.as_ref()).size(12.).color(
+                        egui::WidgetText::from(egui::RichText::new(name.as_ref()).size(13.).color(
                             if chosen {
                                 Color32::from_gray(239)
                             } else {
@@ -1958,23 +2112,21 @@ impl Browser {
                         egui::TextStyle::Small,
                     );
                     ui.painter()
-                        .galley(hit.min + egui::vec2(2., 25.), counts, modern_ui::MUTED);
+                        .galley(hit.min + egui::vec2(2., 26.), counts, modern_ui::MUTED);
                     if response.clicked() {
-                        self.locate_folder(&dir.path);
+                        self.activate_tree_folder(&dir.path);
                     }
                     if response.secondary_clicked() && !self.selected_folders.contains(&dir.path) {
                         self.selected_folders.clear();
                         self.selected_folders.insert(dir.path.clone());
                     }
-                    response.clone().on_hover_text(media_browser::ui_format!(
-                        msg_267ef9791aaf,
-                        display_path(&dir.path),
-                        dir.direct.images,
-                        dir.direct.videos,
-                        direct.get(&dir.path).copied().unwrap_or(0),
-                        dir.recursive.images,
-                        dir.recursive.videos
-                    ));
+                    response.clone().on_hover_ui(|ui| {
+                        ui.set_max_width(340.);
+                        ui.label(media_browser::ui_format!(
+                            msg_267ef9791aaf, display_path(&dir.path), dir.direct.images,
+                            dir.direct.videos, direct.get(&dir.path).copied().unwrap_or(0),
+                            dir.recursive.images, dir.recursive.videos));
+                    });
                     response.context_menu(|ui| self.folder_menu(ui, &dir.path));
                 }
             });
@@ -1993,7 +2145,7 @@ impl Browser {
         }
         let Some(prepared) = self.prepared.clone() else {
             ui.vertical_centered(|ui| {
-                ui.add_space(100.);
+                ui.add_space((ui.available_height() * 0.32).clamp(24., 240.));
                 if self.snapshot.is_none() {
                     let (r, _) = ui.allocate_exact_size(egui::vec2(64., 64.), egui::Sense::hover());
                     media_browser::branding::paint(ui.painter(), r);
@@ -2006,7 +2158,17 @@ impl Browser {
                 } else {
                     media_browser::ui_text!(msg_1d3a0176f221)
                 });
-                ui.label(media_browser::ui_text!(msg_b7622205cdd2));
+                ui.add_space(4.);
+                ui.weak(media_browser::ui_text!(msg_b7622205cdd2));
+                if self.snapshot.is_none() && !self.scan_busy {
+                    ui.add_space(16.);
+                    let accent = self.workspace.appearance.accent();
+                    if ui.add(egui::Button::new(egui::RichText::new(media_browser::ui_text!(msg_fcf8b4bff0df))
+                        .color(modern_ui::CANVAS)).fill(accent).corner_radius(8.)
+                        .min_size(egui::vec2(152., 36.))).clicked() {
+                        self.pick_media_folder();
+                    }
+                }
             });
             return;
         };
@@ -2019,7 +2181,8 @@ impl Browser {
         self.sticky_toggle_regions.clear();
         self.sticky_jump_button = None;
         self.sticky_jump_target = None;
-        let output = show_media_scroll(ui, self.watch_epoch, offset, |ui, viewport| {
+        let gesture_drag=self.gestures.enabled && self.selection.is_empty() && self.selected_folders.is_empty();
+        let output = show_media_scroll_with_gestures(ui, self.watch_epoch, offset, gesture_drag, |ui, viewport| {
             ui.set_min_height(prepared.layout.height);
             ui.set_min_width(width);
             let origin = ui.min_rect().min;
@@ -2036,7 +2199,9 @@ impl Browser {
                 .layout
                 .visible_headers(viewport.min.y, viewport.max.y)
             {
-                self.folder_header(ui, header, origin, &prepared.snapshot.root);
+                if !self.trash_hides_folder(&header.directory) {
+                    self.folder_header(ui, header, origin, &prepared.snapshot.root);
+                }
             }
             if let Some(state) = loading_ui::empty_list_state(
                 prepared.snapshot.finished && !self.scan_busy,
@@ -2054,6 +2219,20 @@ impl Browser {
             // inserted first. Detail pixels keep priority0. Nearby geometry
             // shares priority3 with pixel prefetch, inserted first; all
             // per-frame/job caps stay fixed.
+            // The normal JPEG preview reports oriented dimensions before decoding.
+            // Let the first four visible probes do both jobs while layout is empty.
+            // Keep those requests alive after metadata arrives until the first
+            // authoritative card layout can take over their request keys.
+            let initial = if prepared.layout.rectangles.is_empty() && viewport.min.y == 0.
+                && self.detail.is_none() && !media_browser::media_path::virtual_hint(&prepared.snapshot.root)
+            {
+                viewport_geometry_requests(&prepared.layout, viewport.min.y, viewport.max.y,
+                    4, false, |_| false).into_iter().filter_map(|(id, priority)| {
+                        let record = &prepared.snapshot.files[*prepared.lookup.get(&id)?];
+                        (priority == 2 && record.file.kind == MediaKind::Image
+                            && first_preview_jpeg(&record.file.path)).then_some(id)
+                    }).collect::<Vec<_>>()
+            } else { Vec::new() };
             for (id, priority) in viewport_geometry_requests(
                 &prepared.layout,
                 viewport.min.y,
@@ -2063,7 +2242,7 @@ impl Browser {
                     .as_ref()
                     .is_some_and(|b| b.legacy_sizing_priority),
                 |id| {
-                    prepared.lookup.get(&id).is_some_and(|index| {
+                    !initial.contains(&id) && prepared.lookup.get(&id).is_some_and(|index| {
                         self.dimension_hints.contains(
                             self.generation,
                             id,
@@ -2072,6 +2251,9 @@ impl Browser {
                     })
                 },
             ) {
+                if priority >= 4 && media_browser::media_path::virtual_hint(&prepared.snapshot.root) {
+                    continue;
+                }
                 if let Some(index) = prepared.lookup.get(&id) {
                     let pixels_first = self
                         .benchmark
@@ -2086,10 +2268,26 @@ impl Browser {
                         4 if !prefetch_first => 3,
                         _ => priority,
                     };
-                    jobs.push(self.job(&prepared.snapshot.files[*index], 0, effective));
+                    let record = &prepared.snapshot.files[*index];
+                    if effective == 1 && initial.contains(&id) {
+                        let key = ThumbnailKey::resolve(&mut self.thumbnail_keys, record, 64);
+                        if !self.failures.contains_key(&key) && !self.textures.contains_key(&key) {
+                            let mut preview = self.job(record, 64, effective);
+                            preview.decode_bucket = thumbnail_bucket(
+                                prepared.layout.column_width * ui.ctx().pixels_per_point());
+                            jobs.push(preview);
+                            continue;
+                        }
+                        if self.dimension_hints.contains(self.generation, id, &record.file.fingerprint) {
+                            continue;
+                        }
+                    }
+                    jobs.push(self.job(record, 0, effective));
                 }
             }
-            for pending in &prepared.layout.sizing_rows {
+            for pending in prepared.layout.sizing_in(
+                viewport.min.y - viewport.height(), viewport.max.y + viewport.height(),
+            ) {
                 if pending.rect.bottom() < viewport.min.y - viewport.height()
                     || pending.rect.y > viewport.max.y + viewport.height()
                 {
@@ -2149,6 +2347,13 @@ impl Browser {
             } else {
                 viewport.height()
             };
+            let movement = viewport.min.y - self.scroll_y;
+            if movement != 0. {
+                self.list_still_since = Instant::now();
+            }
+            let mut nearby = Vec::new();
+            let mut visible_bytes = 0usize;
+            let compact = self.adaptive_photo_uploads && self.compact_list_retention;
             for card in prepared
                 .layout
                 .visible_cards(viewport.min.y - prefetch, viewport.max.y + prefetch)
@@ -2157,15 +2362,25 @@ impl Browser {
                     continue;
                 };
                 let record = &prepared.snapshot.files[*index];
+                if self.trash_blocks_media(record.id) { continue; }
                 let priority =
                     if card.rect.bottom() >= viewport.min.y && card.rect.y <= viewport.max.y {
                         1
                     } else {
                         3
                     };
-                let key = self.progressive_job(record, bucket, priority, jobs);
-                if card.rect.bottom() < viewport.min.y || card.rect.y > viewport.max.y {
+                if priority == 3 {
+                    let above = card.rect.bottom() < viewport.min.y;
+                    if compact && ((movement > 0. && above) || (movement < 0. && !above)) {
+                        continue;
+                    }
+                    let distance = (viewport.min.y - card.rect.bottom()).max(card.rect.y - viewport.max.y);
+                    nearby.push((distance, record));
                     continue;
+                }
+                let key = self.progressive_job(record, bucket, priority, jobs);
+                if let Some(entry) = self.textures.get(&key) {
+                    visible_bytes += entry.bytes;
                 }
                 let rect = to_rect(card.rect, origin);
                 self.list_regions.insert(card.id, rect);
@@ -2226,18 +2441,15 @@ impl Browser {
                     if let Some(smoke) = &mut self.format_smoke {
                         smoke.list_region = Some(fit);
                     }
-                    ui.painter().image(
-                        texture.id(),
-                        fit,
-                        Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
-                        Color32::WHITE,
-                    );
+                    egui::Image::new((texture.id(), fit.size()))
+                        .corner_radius(modern_ui::CARD_RADIUS)
+                        .paint_at(ui, fit);
                 } else if let Some(error) = self.failures.get(&key).or(record.error.as_ref()) {
-                    ui.painter().text(
+                    modern_ui::centered_text(
+                        ui.painter(),
                         rect.center(),
-                        egui::Align2::CENTER_CENTER,
                         media_browser::ui_text!(msg_1fe9e120a450),
-                        egui::FontId::proportional(15.),
+                        15.,
                         modern_ui::DANGER,
                     );
                     response.clone().on_hover_text(error);
@@ -2297,6 +2509,8 @@ impl Browser {
                     ui.scope_id().with(("check", card.id)),
                     egui::Sense::click_and_drag(),
                 );
+                self.control_regions.push(check);
+                self.control_regions.push(features::favorite_rect(rect));
                 self.drag_select_card(ui, card.id, rect, &checkbox, &response);
                 if selected || response.hovered() || checkbox.hovered() || checkbox.has_focus() {
                     modern_ui::selection_mark(
@@ -2320,7 +2534,7 @@ impl Browser {
                             if selected {
                                 self.workspace.appearance.accent()
                             } else {
-                                modern_ui::BORDER.gamma_multiply(hover)
+                                Color32::from_white_alpha((85. * hover) as u8)
                             },
                         ),
                         egui::StrokeKind::Inside,
@@ -2351,7 +2565,39 @@ impl Browser {
                     self.selection_anchor = Some(card.id);
                 }
                 response.context_menu(|ui| self.media_menu(ui, record));
-                response.on_hover_text(record.file.path.display().to_string());
+                response.on_hover_text(display_path(&record.file.path));
+            }
+            if compact {
+                // While moving, give workers a runway in the direction of travel.
+                // Once stationary, do not keep evicting and rereading the next screen.
+                let slots = if movement == 0. { prefetch_slots(bucket, visible_bytes) } else { 128 };
+                if nearby.len() > slots {
+                    // Stable ties keep a still viewport from rotating requests between columns.
+                    nearby.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    if movement == 0. && self.detail.is_none() && self.preview_active.is_none() {
+                        let delay = Duration::from_millis(400);
+                        if self.list_still_since.elapsed() >= delay {
+                            // Beyond the GPU retention window only prepare bounded local
+                            // JPEGs on disk. No visible upload or full-size image job.
+                            let mut remaining = 64;
+                            for (_, record) in &nearby[slots..] {
+                                if record.file.kind == MediaKind::Image && record.file.path.extension()
+                                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
+                                    && !media_browser::media_path::virtual_hint(&record.file.path) {
+                                    jobs.push(self.job(record, bucket, crate::thumbnails::IDLE_JPEG));
+                                    remaining -= 1;
+                                    if remaining == 0 { break; }
+                                }
+                            }
+                        } else {
+                            ui.ctx().request_repaint_after(delay.saturating_sub(self.list_still_since.elapsed()));
+                        }
+                    }
+                    nearby.truncate(slots);
+                }
+            }
+            for (_, record) in nearby {
+                self.progressive_job(record, bucket, 3, jobs);
             }
         });
         self.scroll_y = output.state.clamped_offset().y;
@@ -2604,6 +2850,9 @@ impl eframe::App for Browser {
         if let Some(smoke) = &mut self.features_smoke {
             smoke.inject(raw);
         }
+        if let Some(smoke) = &mut self.daily_smoke {smoke.inject(raw);}
+        if let Some(smoke) = &mut self.video_switch_smoke {smoke.inject(raw);}
+        if let Some(smoke) = &mut self.transport_smoke {smoke.inject(raw);}
         if let Some(smoke) = &mut self.design_smoke {
             smoke.inject(raw);
         }
@@ -2641,6 +2890,7 @@ impl eframe::App for Browser {
                 }
             }
         }
+        if let Some(smoke)=&mut self.gesture_smoke {smoke.inject(raw);}
         self.raw_controls(ctx, raw);
     }
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2653,9 +2903,9 @@ impl eframe::App for Browser {
         self.features_tick(&ctx);
         self.motion_rect = None;
         self.frame_textures.clear();
-        self.visible_videos.clear();
         self.preview_controls_rect = None;
         self.preview_seek_rect = None;
+        self.preview_volume_rect = None;
         self.list_animation_requests.clear();
         let list_visible = self.detail.is_none()
             && !self.trash_releasing()
@@ -2672,6 +2922,8 @@ impl eframe::App for Browser {
         self.animation.tick(&ctx);
         self.control_focused = false;
         self.control_regions.clear();
+        self.volume_regions.clear();
+        self.video_retry_button = None;
         self.hovered_video = None;
         self.video_region = None;
         self.video_exclusion = None;
@@ -2683,19 +2935,24 @@ impl eframe::App for Browser {
             if self.fullscreen {
                 // Apply after window creation as well: initial inner-size restoration can
                 // otherwise leave a fullscreen request at the normal window dimensions.
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                self.apply_fullscreen(true);
             }
             if self.first_ui_report.is_some() {
                 self.first_ui_ms = Some(self.started.elapsed().as_millis());
             }
             ctx.request_repaint();
+            // A warm index may already be queued. Adopt the generation before
+            // polling so layout can run during the first native render.
+            if self.initial_open.is_some() {
+                if let Some(root) = self.initial_root.take() {
+                    self.navigate(root, false);
+                }
+            }
         } else if let Some(root) = self.initial_root.take() {
             self.navigate(root, false);
         }
-        // Do not consume early snapshots with generation zero before initial navigation.
-        if self.initial_open.is_none() || self.initial_root.is_none() {
-            self.poll(&ctx);
-        }
+        self.poll(&ctx);
+        self.visible_videos.clear();
 
         if let Some(benchmark) = &mut self.benchmark {
             let (ready, media, height) = self
@@ -2733,12 +2990,13 @@ impl eframe::App for Browser {
         }
         self.sidebar_button_rect = None;
         self.sidebar_pin_rect = None;
-        egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
-        egui::Panel::bottom("status").show(ui, |ui| self.bottom_status_bar(ui));
+        egui::Panel::top("toolbar").frame(egui::Frame::new().fill(modern_ui::CHROME).inner_margin(egui::Margin::symmetric(6, 2))).show(ui, |ui| self.toolbar(ui));
+        egui::Panel::bottom("status").frame(egui::Frame::new().fill(modern_ui::CHROME).inner_margin(egui::Margin::symmetric(12, 1))).show(ui, |ui| self.bottom_status_bar(ui));
         let sidebar_was_pinned = self.pinned;
         if sidebar_was_pinned {
             egui::Panel::left("directory")
-                .exact_size(220.)
+                .frame(egui::Frame::new().fill(modern_ui::CHROME).inner_margin(10.))
+                .exact_size(280.)
                 .show(ui, |ui| self.sidebar_contents(ui));
         }
         egui::CentralPanel::default().show(ui, |ui| self.list(ui, &mut jobs));
@@ -2789,14 +3047,15 @@ impl eframe::App for Browser {
                     }
                 }
                 let available_height = (screen.bottom() - anchor.y - 28.).max(40.);
-                let width = 220_f32.min((screen.width() - 24.).max(40.));
+                let width = 280_f32.min((screen.width() - 24.).max(40.));
                 let area = egui::Area::new(egui::Id::unique("directory-overlay"))
                     .order(egui::Order::Foreground)
                     .fixed_pos(anchor)
                     .constrain_to(screen)
                     .show(&ctx, |ui| {
                         egui::Frame::new()
-                            .fill(Color32::from_rgb(28, 30, 34))
+                            .fill(modern_ui::CHROME)
+                            .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(96) })
                             .corner_radius(8.)
                             .stroke(egui::Stroke::new(1., modern_ui::BORDER))
                             .inner_margin(10.)
@@ -2822,12 +3081,16 @@ impl eframe::App for Browser {
         if self.pending_trash.is_some() {
             if let Some(rect)=self.trash_undo_panel {self.control_regions.push(rect);}
         }
+        self.preview.hovered = false;
         self.detail(&ctx, &mut jobs);
+        if !self.preview.hovered { self.preview.clear(); }
+        self.file_dialogs(&ctx);
         self.paint_closing_motion(&ctx);
-        self.folder_undo_ui(&ctx);
         self.trash_ui(&ctx);
         self.rotation_dialog(&ctx);
         self.workspace_ui(&ctx);
+        self.gesture_tick(&ctx);
+        if let Some(mut smoke)=self.gesture_smoke.take() {smoke.tick(self,&ctx);self.gesture_smoke=Some(smoke);}
         let list_visible = self.detail.is_none()
             && !self.trash_releasing()
             && self.rotation.is_none()
@@ -2888,7 +3151,7 @@ impl eframe::App for Browser {
                 {
                     self.snapshot_image(&ctx, &path.with_extension("png").to_string_lossy());
                 }
-                rows.push(serde_json::json!({"elapsed_ms":elapsed.as_secs_f64()*1000.,"visible_ready":ready,"visible_clear_ready":clear_ready,"visible_pending_geometry":pending_geometry,"visible_cards":self.list_regions.len(),"scan_complete":!self.scan_busy,"metadata_ready":self.snapshot.as_ref().map_or(0, |s| s.files.iter().filter(|m|m.width.is_some()).count()),"media":self.snapshot.as_ref().map_or(0,|s|s.files.len()),"layout":self.prepared.as_ref().map(|p|serde_json::json!({"geometry":format!("{:016x}",layout_geometry_digest(&p.layout)),"cards":p.layout.rectangles.len(),"metadata_ready":p.snapshot.files.iter().filter(|m|m.width.is_some()).count(),"scroll_y":self.scroll_y})),"decoded":self.decoded,"cache_hits":self.cache_hits,"failures":self.failures.len(),"thumbnail_pipeline":self.thumbnails.stats(),"visible_gif_stats":self.list_animations.stats(),"visible_gif_texture_bytes":self.list_animations.texture_bytes(),"visible_gif_frames":self.list_animations.entries.iter().map(|(id,e)|serde_json::json!({"id":id,"sequence":e.sequence,"cycle":e.cycle,"ended":e.ended,"error":e.error})).collect::<Vec<_>>(),"texture_retention_policy":if self.adaptive_photo_uploads && self.compact_list_retention {"hot-plus16MiB-soft128MiB"} else {"legacy-double-hot-soft256MiB"},"texture_extra_video_posters":self.extra_video_posters,"texture_poster_policy":if self.adaptive_video_posters {"visible-list-posters-with-cpu-byte-guards"} else {"legacy-photo-only-no-active-video"},"texture_submission_policy":if self.adaptive_photo_uploads {"visible-photo-max4-cpu2ms-extra2MiB"} else {"fixed2"},"texture_extra_submissions":self.upload_extra_total,"texture_max_submissions_per_frame":self.upload_max_per_frame,"texture_extra_bytes_max":self.upload_extra_bytes_max,"texture_prepare_max_ms":self.upload_prepare_max_ms,"metadata_index_batch_counts":self.library.metadata_batch_counts(),"video_first_ready_render_ms":self.player.as_ref().and_then(|p|p.lock().ok().and_then(|p|p.first_ready_render_ms))}));
+                rows.push(serde_json::json!({"elapsed_ms":elapsed.as_secs_f64()*1000.,"visible_ready":ready,"visible_clear_ready":clear_ready,"visible_pending_geometry":pending_geometry,"visible_cards":self.list_regions.len(),"scan_complete":!self.scan_busy,"metadata_ready":self.snapshot.as_ref().map_or(0, |s| s.files.iter().filter(|m|m.width.is_some()).count()),"media":self.snapshot.as_ref().map_or(0,|s|s.files.len()),"layout":self.prepared.as_ref().map(|p|serde_json::json!({"geometry":format!("{:016x}",layout_geometry_digest(&p.layout)),"cards":p.layout.rectangles.len(),"metadata_ready":p.snapshot.files.iter().filter(|m|m.width.is_some()).count(),"scroll_y":self.scroll_y})),"decoded":self.decoded,"cache_hits":self.cache_hits,"failures":self.failures.len(),"thumbnail_pipeline":self.thumbnails.stats(),"visible_gif_stats":self.list_animations.stats(),"visible_gif_texture_bytes":self.list_animations.texture_bytes(),"visible_gif_frames":self.list_animations.entries.iter().map(|(id,e)|serde_json::json!({"id":id,"sequence":e.sequence,"cycle":e.cycle,"ended":e.ended,"error":e.error})).collect::<Vec<_>>(),"texture_retention_policy":if self.adaptive_photo_uploads && self.compact_list_retention {"hot-plus16MiB-soft128MiB"} else {"legacy-double-hot-soft256MiB"},"texture_extra_video_posters":self.extra_video_posters,"texture_poster_policy":if self.adaptive_video_posters {"visible-list-posters-with-cpu-byte-guards"} else {"legacy-photo-only-no-active-video"},"texture_submission_policy":if self.adaptive_photo_uploads {"visible-photo-top8-else4-cpu2ms-extra2MiB-static-photo4MiB"} else {"fixed2"},"texture_extra_submissions":self.upload_extra_total,"texture_max_submissions_per_frame":self.upload_max_per_frame,"texture_extra_bytes_max":self.upload_extra_bytes_max,"texture_prepare_max_ms":self.upload_prepare_max_ms,"metadata_index_batch_counts":self.library.metadata_batch_counts(),"video_first_ready_render_ms":self.player.as_ref().and_then(|p|p.lock().ok().and_then(|p|p.first_ready_render_ms))}));
                 if let Some(prepared) = &self.prepared {
                     let row = rows.last_mut().unwrap();
                     row["layout"]["build_ms"] = serde_json::json!(prepared.build_ms);
@@ -2938,6 +3201,18 @@ impl eframe::App for Browser {
             self.features_smoke = Some(smoke);
         }
         self.smoke(&ctx);
+        if let Some(mut smoke) = self.daily_smoke.take() {
+            smoke.tick(self, &ctx);
+            self.daily_smoke = Some(smoke);
+        }
+        if let Some(mut smoke) = self.video_switch_smoke.take() {
+            smoke.tick(self, &ctx);
+            self.video_switch_smoke = Some(smoke);
+        }
+        if let Some(mut smoke) = self.transport_smoke.take() {
+            smoke.tick(self, &ctx);
+            self.transport_smoke = Some(smoke);
+        }
         if let Some(mut smoke) = self.folder_smoke.take() {
             smoke.tick(self, &ctx);
             self.folder_smoke = Some(smoke);
@@ -3042,12 +3317,16 @@ impl eframe::App for Browser {
             subtitles: self.subtitles.clone(),
             video_end_action: self.video_end_action,
             shortcuts: self.shortcuts.clone(),
+            gestures: self.gestures.clone(),
             settings: self.settings.clone(),
             target_width: self.target_width,
             pinned: self.pinned,
-            last_root: self.snapshot.as_ref().map(|s| s.root.clone()),
+            // Navigation clears the old snapshot before the new scan completes.
+            // Persist the requested view as well when quitting in that interval.
+            last_root: self.watch_root.clone().or_else(|| self.snapshot.as_ref().map(|s| s.root.clone())),
             volume: self.volume,
             muted: self.muted,
+            playback_speed: self.playback_speed,
         };
         if let Ok(data) = serde_json::to_vec_pretty(&config) {
             let _ = std::fs::create_dir_all(&self.data_dir);
@@ -3089,6 +3368,9 @@ fn show_media_scroll<R>(
     offset: Option<f32>,
     body: impl FnOnce(&mut egui::Ui, Rect) -> R,
 ) -> egui::scroll_area::ScrollAreaOutput<R> {
+    show_media_scroll_with_gestures(ui, epoch, offset, false, body)
+}
+fn show_media_scroll_with_gestures<R>(ui: &mut egui::Ui, epoch: u64, offset: Option<f32>, gestures: bool, body: impl FnOnce(&mut egui::Ui, Rect) -> R) -> egui::scroll_area::ScrollAreaOutput<R> {
     let old_scroll = ui.spacing().scroll;
     ui.spacing_mut().scroll.floating = false;
     ui.spacing_mut().scroll.bar_width = 14.;
@@ -3097,6 +3379,7 @@ fn show_media_scroll<R>(
     ui.spacing_mut().scroll.handle_min_length = 44.;
     ui.spacing_mut().scroll.foreground_color = true;
     let mut area = media_scroll_area(epoch);
+    if gestures {area=area.scroll_source(egui::scroll_area::ScrollSource {drag:egui::scroll_area::DragScroll::Never,..Default::default()});}
     if let Some(offset) = offset {
         // egui integrates against the previous frame's bounds before measuring
         // this frame's content. A restored position in newly grown content must
@@ -3112,6 +3395,79 @@ fn show_media_scroll<R>(
 #[cfg(test)]
 mod scrolling_tests {
     use super::*;
+
+    #[test]
+    fn cold_start_overlaps_explicit_open_and_respects_serial_mode() {
+        let cache = Path::new("target/missing-startup-test-index");
+        let args = vec!["--open".to_owned(), "album".to_owned()];
+        assert!(StartupLibrary::should_overlap(&args, cache));
+        assert!(!StartupLibrary::should_overlap(&args[..1], cache));
+        let mut serial = args;
+        serial.push("--startup-serial-library".to_owned());
+        assert!(!StartupLibrary::should_overlap(&serial, cache));
+        assert!(first_preview_jpeg(Path::new("local.JpEg")));
+        assert!(!first_preview_jpeg(Path::new("local.png")));
+        #[cfg(windows)]
+        assert!(!first_preview_jpeg(Path::new(r"\\server\media\local.jpg")));
+    }
+
+    #[test]
+    fn resident_thumbnail_key_requires_exact_path_version_kind_and_size() {
+        let hit = ThumbnailKey {
+            path: "album/a.jpg".into(),
+            version: Fingerprint { bytes: 10, modified_ns: 7 },
+            kind: MediaKind::Image,
+            bucket: 512,
+            key: "cached".into(),
+        };
+        let mut record = MediaRecord {
+            id: 1, file: media_browser::domain::MediaFile {
+                path: hit.path.clone(), parent: "album".into(),
+                kind: hit.kind, fingerprint: hit.version.clone(),
+            },
+            width: None, height: None, duration_ms: None, revision: 0, error: None,
+        };
+        let mut keys = HashMap::new();
+        let original = ThumbnailKey::resolve(&mut keys, &record, 256);
+        for bucket in [512, 1024, 256, 64, 512, 256] {
+            let job = ThumbJob {
+                generation: 1, id: record.id, file: record.file.clone(),
+                bucket, decode_bucket: bucket, region: None, priority: 1,
+            };
+            assert_eq!(ThumbnailKey::resolve(&mut keys, &record, bucket), job.key());
+        }
+        assert_eq!(keys.len(), 4);
+        assert!(hit.matches(&record, 512));
+        assert!(!hit.matches(&record, 256));
+        record.file.path = "album/./a.jpg".into();
+        assert!(!hit.matches(&record, 512));
+        record.file.path = hit.path.clone();
+        record.file.kind = MediaKind::Video;
+        assert!(!hit.matches(&record, 512));
+        record.file.kind = hit.kind;
+        record.file.fingerprint.modified_ns += 1;
+        assert!(!hit.matches(&record, 512));
+        assert_ne!(ThumbnailKey::resolve(&mut keys, &record, 256), original);
+        for i in 1..=1100 {
+            record.id = i;
+            ThumbnailKey::resolve(&mut keys, &record, 256);
+            assert!(keys.len() <= 1024);
+        }
+    }
+
+    #[test]
+    fn prefetch_respects_both_inactive_and_total_texture_space() {
+        let mib = 1024 * 1024;
+        for bucket in [256, 512, 1024] {
+            let bytes = (bucket as usize).pow(2) * 4 + 64 * 64 * 4;
+            for used in [0, 100, 121, 127, 128, 160] {
+                let slots = prefetch_slots(bucket, used * mib);
+                assert!(slots * bytes <= 15 * mib);
+                assert!(slots * bytes <= (128 * mib).saturating_sub(used * mib));
+                assert_eq!(slots > 0, used < 127);
+            }
+        }
+    }
 
     #[test]
     fn visible_empty_column_does_not_wait_for_a_below_screen_sizing_label() {
@@ -3237,6 +3593,38 @@ mod scrolling_tests {
         assert_eq!(hints.versions.len(), 1);
         assert!(!hints.contains(2, 257, &version));
         assert!(hints.contains(2, 1, &changed));
+    }
+
+    #[test]
+    fn batched_eviction_matches_repeated_oldest_for_ties_and_mixed_sizes() {
+        let ctx = egui::Context::default();
+        let handle = ctx.load_texture("evict", egui::ColorImage::filled([1,1], egui::Color32::WHITE), Default::default());
+        for count in [0usize, 1, 3, 4, 9, 257, 1024] {
+            let make = |i: usize| TextureEntry {
+                texture: handle.clone(), bytes: 4 + i % 13 * 2048,
+                last_frame: (i % 7) as u64, source_size: (1,1),
+            };
+            for limit in [0, 1, 5, 7] {
+                for budget in [0, 10_000, 1_000_000, usize::MAX] {
+                    let mut map: HashMap<_,_> = (0..count).map(|i| (i.to_string(), make(i))).collect();
+                    let total = map.values().map(|e| e.bytes).sum::<usize>();
+                    let mut order: Vec<_> = map.iter().filter(|(_,e)| e.last_frame < limit)
+                        .map(|(k,e)| (k.clone(), e.last_frame, e.bytes)).collect();
+                    order.sort_by_key(|x| x.1);
+                    let mut expected = total;
+                    let mut removed = HashSet::new();
+                    for (key, _, size) in order {
+                        if expected <= budget { break; }
+                        expected -= size;
+                        removed.insert(key);
+                    }
+                    assert_eq!(trim_textures_to_budget(&mut map,total,budget,|e|e.last_frame < limit),expected);
+                    assert_eq!(map.len() + removed.len(), count);
+                    assert!(map.keys().all(|key| !removed.contains(key)));
+                    assert_eq!(map.values().map(|e|e.bytes).sum::<usize>(), expected);
+                }
+            }
+        }
     }
 
     #[test]
@@ -3468,6 +3856,12 @@ fn contain(rect: Rect, size: Vec2) -> Rect {
     let scale = (rect.width() / size.x).min(rect.height() / size.y);
     Rect::from_center_size(rect.center(), size * scale)
 }
+fn first_preview_jpeg(path: &Path) -> bool {
+    !media_browser::media_path::virtual_hint(path)
+        && path.extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg")
+        })
+}
 fn thumbnail_bucket(width: f32) -> u32 {
     if width <= 256. {
         256
@@ -3489,19 +3883,12 @@ fn display_path(path: &Path) -> String {
         text.trim_start_matches(r"\\?\").to_owned()
     }
 }
-fn default_data_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("LargeScreenMediaBrowser")
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("Library/Application Support/LargeScreenMediaBrowser")
+#[cfg(test)]
+mod display_path_tests {
+    use super::*;
+    #[test] fn extended_drive_and_unc_prefixes_are_display_only() {
+        assert_eq!(display_path(Path::new(r"\\?\G:\G\下载\clip.mp4")),r"G:\G\下载\clip.mp4");
+        assert_eq!(display_path(Path::new(r"\\?\UNC\nas\media\clip.mp4")),r"\\nas\media\clip.mp4");
+        assert_eq!(display_path(Path::new(r"G:\normal\clip.mp4")),r"G:\normal\clip.mp4");
     }
 }

@@ -217,6 +217,12 @@ impl Heif {
         }
     }
     pub fn decode(&self, path: &Path) -> Result<image::RgbaImage, String> {
+        self.decode_path(path, None)
+    }
+    pub(crate) fn decode_for_copy(&self, path: &Path, budget: crate::thumbnails::ClipboardBudget) -> Result<image::RgbaImage, String> {
+        self.decode_path(path, Some(budget))
+    }
+    fn decode_path(&self, path: &Path, clipboard: Option<crate::thumbnails::ClipboardBudget>) -> Result<image::RgbaImage, String> {
         use std::io::Read;
         let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
         if file.metadata().map_err(|e| e.to_string())?.len() > 512 * 1024 * 1024 {
@@ -229,9 +235,9 @@ impl Heif {
         if bytes.len() > 512 * 1024 * 1024 {
             return Err(media_browser::ui_text!(msg_095968eeacbd).into());
         }
-        unsafe { self.decode_memory(&bytes) }
+        unsafe { self.decode_memory(&bytes, clipboard) }
     }
-    unsafe fn decode_memory(&self, bytes: &[u8]) -> Result<image::RgbaImage, String> {
+    unsafe fn decode_memory(&self, bytes: &[u8], clipboard: Option<crate::thumbnails::ClipboardBudget>) -> Result<image::RgbaImage, String> {
         unsafe {
             macro_rules! sym {
                 ($name:literal, $ty:ty) => {
@@ -286,16 +292,24 @@ impl Heif {
             if ctx.is_null() {
                 return Err(media_browser::ui_text!(msg_ff7f1d6e58be).into());
             }
-            limit(ctx, 10000);
+            if clipboard.is_none() { limit(ctx, 10000); }
             let mut handle = ptr::null_mut();
             let mut img = ptr::null_mut();
             let result = (|| {
                 read(ctx, bytes.as_ptr().cast(), bytes.len(), ptr::null()).check()?;
                 primary(ctx, &mut handle).check()?;
+                if let Some(budget) = clipboard {
+                    if handle.is_null() { return Err("HEIF primary image missing".into()); }
+                    let get_w = sym!("heif_image_handle_get_width", unsafe extern "C" fn(*const c_void) -> i32);
+                    let get_h = sym!("heif_image_handle_get_height", unsafe extern "C" fn(*const c_void) -> i32);
+                    budget.check(get_w(handle) as u32, get_h(handle) as u32, bytes.len() as u64)?;
+                }
                 // RGB / interleaved RGBA. Default options apply container transforms.
                 decode(handle, &mut img, 1, 11, ptr::null()).check()?;
                 let (w, h) = (width(img, 10), height(img, 10));
-                if w <= 0 || h <= 0 || (w as u64) * (h as u64) > 100_000_000 {
+                if let Some(budget) = clipboard {
+                    budget.check(w as u32, h as u32, bytes.len() as u64)?;
+                } else if w <= 0 || h <= 0 || (w as u64) * (h as u64) > 100_000_000 {
                     return Err(media_browser::ui_text!(msg_7429f31a8d69).into());
                 }
                 let mut stride = 0usize;

@@ -656,7 +656,7 @@
       "format_template": true
     },
     "msg_13e5048c59b9": {
-      "text": "正在加载视频或恢复位置…",
+      "text": "正在准备播放",
       "source": "正在加载视频或恢复位置…",
       "references": [
         {
@@ -2292,7 +2292,7 @@
       "format_template": true
     },
     "msg_5f90fbb83585": {
-      "text": "打开详情",
+      "text": "打开",
       "source": "打开详情",
       "references": [
         {
@@ -2376,7 +2376,7 @@
       "format_template": false
     },
     "msg_40755a95fb42": {
-      "text": "全选当前结果 · Ctrl+A",
+      "text": "全选当前结果",
       "source": "全选当前结果 · Ctrl+A",
       "references": [
         {
@@ -6527,7 +6527,7 @@
       ]
     },
     "msg_202faaeaf44d": {
-      "text": "更改即时生效",
+      "text": "除缓存位置外，更改即时生效",
       "source": "更改即时生效",
       "references": [
         {
@@ -8092,6 +8092,846 @@
         "\"{count} 项将在 {seconds} 秒后移入回收站\""
       ],
       "format_template": true
+    },
+    "video_player_start_hint": {
+      "text": "视频播放器未能启动。请确认软件安装完整后重试。",
+      "source": "视频播放器未能启动。请确认软件安装完整后重试。",
+      "references": [
+        {
+          "file": "src/browser.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "video_play_failed_hint": {
+      "text": "暂时无法播放此视频。可以重试，或查看错误详情。",
+      "source": "暂时无法播放此视频。可以重试，或查看错误详情。",
+      "references": [
+        {
+          "file": "src/browser.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "video_error_details": {
+      "text": "错误详情",
+      "source": "错误详情",
+      "references": [
+        {
+          "file": "src/browser.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "video_speed_notice": {
+      "text": "播放速度：{speed:.2}×",
+      "source": "播放速度：{speed:.2}×",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": true
+    },
+    "video_volume_notice": {
+      "text": "音量：{volume:.0}%",
+      "source": "音量：{volume:.0}%",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": true
+    },
+    "video_muted_notice": {
+      "text": "已静音",
+      "source": "已静音",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "video_unmuted_notice": {
+      "text": "已取消静音",
+      "source": "已取消静音",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "video_speed_keys": {
+      "text": "视频调速（每次0.25倍）",
+      "source": "视频调速（每次0.25倍）",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "video_seek_keys": {
+      "text": "视频后退 / 前进5秒",
+      "source": "视频后退 / 前进5秒",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "video_volume_keys": {
+      "text": "视频增大 / 减小音量5%",
+      "source": "视频增大 / 减小音量5%",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "photo_navigation_keys": {
+      "text": "照片上一张 / 下一张",
+      "source": "照片上一张 / 下一张",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "video_mute_key": {
+      "text": "视频静音 / 取消静音",
+      "source": "视频静音 / 取消静音",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "video_reset_speed_key": {
+      "text": "恢复1倍播放速度",
+      "source": "恢复1倍播放速度",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "video_restart_key": {
+      "text": "视频从头播放",
+      "source": "视频从头播放",
+      "references": [
+        {
+          "file": "src/browser_controls.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "gesture_60bf0740c202": {
+      "source": "不操作",
+      "text": "不操作",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_e9d5ca6c1406": {
+      "source": "返回列表",
+      "text": "返回列表",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_9949b1fb5f67": {
+      "source": "最大化 / 还原",
+      "text": "全屏 / 还原",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_b88f02974ea0": {
+      "source": "上一项",
+      "text": "上一项",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_f8baad25a051": {
+      "source": "下一项",
+      "text": "下一项",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_e7b8a9655668": {
+      "source": "上一个媒体目录",
+      "text": "上一个媒体目录",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_8b4863f9a2c6": {
+      "source": "下一个媒体目录",
+      "text": "下一个媒体目录",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_cb4c2831c141": {
+      "source": "鼠标手势",
+      "text": "鼠标手势",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_3c38994f5fd5": {
+      "source": "启用按住左键滑动手势",
+      "text": "启用按住左键滑动手势",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_2930bc467416": {
+      "source": "触发距离",
+      "text": "触发距离",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_bcdfea06ecf3": {
+      "source": "目录跳转只找有视频的目录",
+      "text": "目录跳转只找有视频的目录",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_7c4b19e5f339": {
+      "source": "详情页",
+      "text": "详情页",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_c0fb6bf4415b": {
+      "source": "列表页",
+      "text": "列表页",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_5c4cbd59c72b": {
+      "source": "向上 ↑",
+      "text": "向上 ↑",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_d03f5f188626": {
+      "source": "向下 ↓",
+      "text": "向下 ↓",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_9edadb10295a": {
+      "source": "向左 ←",
+      "text": "向左 ←",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_6305f3143e6d": {
+      "source": "向右 →",
+      "text": "向右 →",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_cc506a0e1d88": {
+      "source": "滑动时预览动作，松开执行；斜滑或滑回起点取消。勾选拖选、控件操作和放大图片平移优先。",
+      "text": "滑动时预览动作，松开执行；斜滑或滑回起点取消。勾选拖选、控件操作和放大图片平移优先。",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_b4142b2598c6": {
+      "source": "恢复默认手势",
+      "text": "恢复默认手势",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_4d4f9e238612": {
+      "source": " · 松开执行",
+      "text": " · 松开执行",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "gesture_4de03bc73368": {
+      "source": " · 无可用目标",
+      "text": " · 无可用目标",
+      "context": "browser_gestures",
+      "format_template": false
+    },
+    "folder_sort_label": {
+      "source": "文件夹",
+      "text": "文件夹",
+      "context": "browser_ui",
+      "format_template": false
+    },
+    "folder_sort_hint": {
+      "source": "文件夹按修改时间从新到旧，文件按文件名自然顺序排列",
+      "text": "文件夹按修改时间从新到旧，文件按文件名自然顺序排列",
+      "context": "browser_ui",
+      "format_template": false
+    },
+    "folder_sort_fixed": {
+      "source": "新→旧",
+      "text": "新→旧",
+      "context": "browser_ui",
+      "format_template": false
+    },
+    "frame_next": {
+      "text": "下一帧",
+      "source": "下一帧",
+      "references": [],
+      "original_literals": []
+    },
+    "play_tools": {
+      "text": "倍速、音量与同步",
+      "source": "倍速、音量与同步",
+      "references": [],
+      "original_literals": []
+    },
+    "speed_label": {
+      "text": "播放速度",
+      "source": "播放速度",
+      "references": [],
+      "original_literals": []
+    },
+    "audio_sync": {
+      "text": "音频延迟",
+      "source": "音频延迟",
+      "references": [],
+      "original_literals": []
+    },
+    "sub_sync": {
+      "text": "字幕延迟",
+      "source": "字幕延迟",
+      "references": [],
+      "original_literals": []
+    },
+    "sync_hint": {
+      "text": "负值提前，正值延后。仅对当前视频生效。",
+      "source": "负值提前，正值延后。仅对当前视频生效。",
+      "references": [],
+      "original_literals": []
+    },
+    "copy_pixels": {
+      "text": "复制图片内容",
+      "source": "复制图片内容",
+      "references": [],
+      "original_literals": []
+    },
+    "copied_pixels": {
+      "text": "已复制图片内容",
+      "source": "已复制图片内容",
+      "references": [],
+      "original_literals": []
+    },
+    "picture_info": {
+      "text": "图片详细信息",
+      "source": "图片详细信息",
+      "references": [],
+      "original_literals": []
+    },
+    "rename_item": {
+      "text": "重命名",
+      "source": "重命名",
+      "references": [],
+      "original_literals": []
+    },
+    "open_using": {
+      "text": "打开方式…",
+      "source": "打开方式…",
+      "references": [],
+      "original_literals": []
+    },
+    "rename_invalid": {
+      "text": "文件名无效，请勿输入路径或保留名称",
+      "source": "文件名无效，请勿输入路径或保留名称",
+      "references": [],
+      "original_literals": []
+    },
+    "one_item": {
+      "text": "请选择一个文件",
+      "source": "请选择一个文件",
+      "references": [],
+      "original_literals": []
+    },
+    "item_changed": {
+      "text": "文件已改变，请刷新后重试",
+      "source": "文件已改变，请刷新后重试",
+      "references": [],
+      "original_literals": []
+    },
+    "busy_action": {
+      "text": "正在处理…",
+      "source": "正在处理…",
+      "references": [],
+      "original_literals": []
+    },
+    "file_exists": {
+      "text": "同名文件已存在，未覆盖",
+      "source": "同名文件已存在，未覆盖",
+      "references": [],
+      "original_literals": []
+    },
+    "copy_big": {
+      "text": "图片过大，超出复制内存预算",
+      "source": "图片过大，超出复制内存预算",
+      "references": [],
+      "original_literals": []
+    },
+    "rotate_count": {
+      "text": "张照片",
+      "source": "张照片",
+      "references": [],
+      "original_literals": []
+    },
+    "done_action": {
+      "text": "确定",
+      "source": "确定",
+      "references": [],
+      "original_literals": []
+    },
+    "cancel_action": {
+      "text": "取消",
+      "source": "取消",
+      "references": [],
+      "original_literals": []
+    },
+    "file_type_label": {
+      "text": "格式",
+      "source": "格式",
+      "references": [],
+      "original_literals": []
+    },
+    "file_pixels": {
+      "text": "分辨率",
+      "source": "分辨率",
+      "references": [],
+      "original_literals": []
+    },
+    "file_bytes": {
+      "text": "文件大小",
+      "source": "文件大小",
+      "references": [],
+      "original_literals": []
+    },
+    "file_path_label": {
+      "text": "路径",
+      "source": "路径",
+      "references": [],
+      "original_literals": []
+    },
+    "taken_at": {
+      "text": "拍摄时间",
+      "source": "拍摄时间",
+      "references": [],
+      "original_literals": []
+    },
+    "changed_at": {
+      "text": "修改时间",
+      "source": "修改时间",
+      "references": [],
+      "original_literals": []
+    },
+    "camera_label": {
+      "text": "相机",
+      "source": "相机",
+      "references": [],
+      "original_literals": []
+    },
+    "no_exif": {
+      "text": "未读取到相机或拍摄时间信息",
+      "source": "未读取到相机或拍摄时间信息",
+      "references": [],
+      "original_literals": []
+    },
+    "preview_error": {
+      "text": "预览不可用",
+      "source": "预览不可用",
+      "references": [],
+      "original_literals": []
+    },
+    "action_failed": {
+      "text": "操作未完成",
+      "source": "操作未完成",
+      "references": [],
+      "original_literals": []
+    },
+    "rename_block": {
+      "text": "等待文件操作完成后再重命名",
+      "source": "等待文件操作完成后再重命名",
+      "references": [],
+      "original_literals": []
+    },
+    "copy_file_item": {
+      "text": "复制文件",
+      "source": "复制文件",
+      "references": [],
+      "original_literals": []
+    },
+    "copy_files_action": {
+      "text": "复制选中文件",
+      "source": "复制选中文件",
+      "references": [],
+      "original_literals": []
+    },
+    "reset_sync": {
+      "text": "归零",
+      "source": "归零",
+      "references": [],
+      "original_literals": []
+    },
+    "file_options": {
+      "text": "文件操作",
+      "source": "文件操作",
+      "references": [],
+      "original_literals": []
+    },
+    "cache_conflict": {
+      "text": "请选择可写目录。已有的 GlimpseCache 须为空或由掠影创建。",
+      "source": "请选择可写目录。已有的 GlimpseCache 须为空或由掠影创建。",
+      "references": [],
+      "original_literals": []
+    },
+    "cache_section": {
+      "text": "缓存位置",
+      "source": "缓存位置",
+      "references": [],
+      "original_literals": []
+    },
+    "cache_current": {
+      "text": "当前目录",
+      "source": "当前目录",
+      "references": [],
+      "original_literals": []
+    },
+    "cache_next": {
+      "text": "重启后使用",
+      "source": "重启后使用",
+      "references": [],
+      "original_literals": []
+    },
+    "cache_open": {
+      "text": "打开目录",
+      "source": "打开目录",
+      "references": [],
+      "original_literals": []
+    },
+    "cache_set": {
+      "text": "选择位置…",
+      "source": "选择位置…",
+      "references": [],
+      "original_literals": []
+    },
+    "cache_auto": {
+      "text": "恢复默认",
+      "source": "恢复默认",
+      "references": [],
+      "original_literals": []
+    },
+    "cache_default": {
+      "text": "程序所在目录优先",
+      "source": "程序所在目录优先",
+      "references": [],
+      "original_literals": []
+    },
+    "cache_unavailable": {
+      "text": "首选目录不可用，已切换到备用目录。",
+      "source": "首选目录不可用，已切换到备用目录。",
+      "references": [],
+      "original_literals": []
+    },
+    "cache_note": {
+      "text": "更换位置后重启生效。新缓存按需生成，原缓存保留。",
+      "source": "缩略图和媒体索引存放在 GlimpseCache。更改后重启生效，新位置按需重建，原缓存保留。",
+      "references": [],
+      "original_literals": []
+    },
+    "cache_override": {
+      "text": "启动参数已指定数据目录。",
+      "source": "启动参数已指定数据目录。",
+      "references": [],
+      "original_literals": []
+    },
+    "cache_preferred": {
+      "text": "首选目录",
+      "source": "首选目录",
+      "references": [],
+      "original_literals": []
+    },
+    "cache_limit": {
+      "text": "缩略图上限",
+      "source": "缩略图上限",
+      "references": [
+        {
+          "file": "src/browser_cache.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "cache_apply": {
+      "text": "应用",
+      "source": "应用",
+      "references": [
+        {
+          "file": "src/browser_cache.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "cache_refresh": {
+      "text": "刷新用量",
+      "source": "刷新用量",
+      "references": [
+        {
+          "file": "src/browser_cache.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "cache_cap_hint": {
+      "text": "上限仅用于 PNG。超出后后台优先清理最久未使用的缩略图。",
+      "source": "上限仅用于 PNG。超出后后台优先清理最久未使用的缩略图。",
+      "references": [
+        {
+          "file": "src/browser_cache.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "cache_sum": {
+      "text": "总用量",
+      "source": "总用量",
+      "references": [
+        {
+          "file": "src/browser_cache.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "cache_png": {
+      "text": "缩略图",
+      "source": "缩略图",
+      "references": [
+        {
+          "file": "src/browser_cache.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "cache_db": {
+      "text": "媒体索引",
+      "source": "媒体索引",
+      "references": [
+        {
+          "file": "src/browser_cache.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "cache_old": {
+      "text": "旧缓存",
+      "source": "旧缓存",
+      "references": [
+        {
+          "file": "src/browser_cache.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "cache_move": {
+      "text": "迁移到当前目录…",
+      "source": "迁移到当前目录…",
+      "references": [
+        {
+          "file": "src/browser_cache.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "cache_warning": {
+      "text": "请先退出使用旧目录的程序。校验通过后移除原缩略图，冲突或超限的文件保留。仅补充未扫描目录的索引，旧数据库、设置和收藏保留。",
+      "source": "请先退出使用旧目录的程序。校验通过后移除原缩略图，冲突或超限的文件保留。仅补充未扫描目录的索引，旧数据库、设置和收藏保留。",
+      "references": [
+        {
+          "file": "src/browser_cache.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "cache_yes": {
+      "text": "确认迁移",
+      "source": "确认迁移",
+      "references": [
+        {
+          "file": "src/browser_cache.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "cache_abort": {
+      "text": "取消",
+      "source": "取消",
+      "references": [
+        {
+          "file": "src/browser_cache.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "cache_moved": {
+      "text": "已迁移",
+      "source": "已迁移",
+      "references": [
+        {
+          "file": "src/browser_cache.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "cache_skipped": {
+      "text": "已保留",
+      "source": "已保留",
+      "references": [
+        {
+          "file": "src/browser_cache.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "cache_freed": {
+      "text": "旧目录减少",
+      "source": "旧目录减少",
+      "references": [
+        {
+          "file": "src/browser_cache.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "cache_rows": {
+      "text": "补充索引",
+      "source": "补充索引",
+      "references": [
+        {
+          "file": "src/browser_cache.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "cache_scanning": {
+      "text": "正在处理",
+      "source": "正在处理",
+      "references": [
+        {
+          "file": "src/browser_cache.rs",
+          "original_line": 1
+        }
+      ],
+      "original_literals": [],
+      "format_template": false
+    },
+    "cache_fail": {
+      "text": "缓存后台任务中断",
+      "source": "缓存后台任务中断",
+      "references": [],
+      "format_template": false
+    },
+    "favorites_filter": {
+      "text": "只看收藏",
+      "source": "只看收藏",
+      "references": [],
+      "format_template": false
+    },
+    "media_duration": {
+      "text": "时长",
+      "source": "时长",
+      "references": [],
+      "format_template": false
+    },
+    "cache_nav": {
+      "text": "缓存管理",
+      "source": "缓存管理",
+      "references": [],
+      "format_template": false
+    },
+    "cache_usage": {
+      "text": "空间用量",
+      "source": "空间用量",
+      "references": [],
+      "format_template": false
+    },
+    "cache_desc": {
+      "text": "管理缩略图和媒体索引，原始照片与视频不受影响。",
+      "source": "管理缩略图和媒体索引，原始照片与视频不受影响。",
+      "references": [],
+      "format_template": false
+    },
+    "cache_system": {
+      "text": "界面语言",
+      "source": "界面语言",
+      "references": [],
+      "format_template": false
     }
   },
   "managed_technical_sources": [

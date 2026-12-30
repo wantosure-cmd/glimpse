@@ -16,6 +16,7 @@ pub(super) struct DetailLayout {
     pub canvas: Option<Rect>,
     pub header: Option<Rect>,
     pub close: Option<Rect>,
+    pub close_visual: Option<Rect>,
     pub fullscreen_button: Option<Rect>,
     pub image_viewport: Option<media_browser::long_png::Region>,
     pub image_viewport_ready: bool,
@@ -27,6 +28,7 @@ pub(super) struct DetailLayout {
     current_image_bytes: usize,
     pub seek: Option<Rect>,
     pub volume: Option<Rect>,
+    pub speed: Option<Rect>,
     pub play_pause: Option<Rect>,
     pub mute: Option<Rect>,
     pub expand: Option<Rect>,
@@ -34,13 +36,23 @@ pub(super) struct DetailLayout {
     pub strip: Option<Rect>,
     pub arrows: Vec<Rect>,
     pub thumbnails: Vec<(MediaId, Rect)>,
+    pub thumbnail_images: Vec<(MediaId,Rect)>,
 }
 
 impl Browser {
+    pub(super) fn apply_fullscreen(&mut self,enabled:bool) {
+        self.native_chrome.set_fullscreen(enabled);
+        self.fullscreen=enabled;
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enabled));
+        // egui-winit refreshes Windows' undecorated-shadow flag here. Fullscreen
+        // alone leaves its 1px NCCALCSIZE compensation active after normal mode.
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+    }
+
     pub(super) fn exit_video_fullscreen(&mut self) {
         if let Some(previous) = self.video_fullscreen.take() {
             self.fullscreen = previous;
-            self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(previous));
+            self.apply_fullscreen(previous);
             self.ctx.request_repaint();
         }
     }
@@ -50,15 +62,15 @@ impl Browser {
             self.video_fullscreen = Some(self.fullscreen);
             self.video_fullscreen_activity = Instant::now();
             self.fullscreen = true;
-            self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            self.apply_fullscreen(true);
             self.ctx.request_repaint();
         }
     }
     fn video_fullscreen_button(&mut self, ui: &mut egui::Ui, header: Rect) {
-        let rect = Rect::from_min_size(egui::pos2(header.right()-104.,header.top()+2.),egui::vec2(60.,28.));
+        let rect = Rect::from_min_size(egui::pos2(header.right()-76.,header.top()+2.),egui::vec2(32.,28.));
         let mut child=ui.new_child(egui::UiBuilder::new().id_salt("video-fullscreen-button").max_rect(rect));
-        let button=child.add_sized(rect.size(),egui::Button::new(media_browser::ui_text!(msg_22ea3f47fee8)))
-            .on_hover_text(format!("{} · Esc",media_browser::ui_text!(msg_aa8b6477c2ce)));
+        let button=icons::icon_button_with_size(&mut child, if self.video_fullscreen.is_some() {icons::Glyph::Restore} else {icons::Glyph::Expand}, media_browser::ui_text!(msg_22ea3f47fee8), rect.size())
+            .on_hover_text("F11 / Esc");
         self.detail_layout.fullscreen_button=Some(button.rect);
         self.control_regions.push(button.rect);
         self.control_focused |= button.has_focus();
@@ -73,125 +85,265 @@ impl Browser {
             icons::icon_button_with_size(&mut child,icons::Glyph::Close,media_browser::ui_text!(msg_3b97d30d35dd),hit.size())
         } else {child.allocate_exact_size(hit.size(),egui::Sense::click()).1};
         self.detail_layout.close=Some(response.rect);
+        self.detail_layout.close_visual=visible.then(|| icons::icon_visual_rect(response.rect));
         self.control_regions.push(response.rect);
         self.control_focused |= response.has_focus();
         response.clicked()
     }
+    fn detail_transport(&mut self, ui: &mut egui::Ui, id: MediaId,
+        next: &mut Option<MediaId>, slider_seek: &mut Option<f64>, toggle_pause: &mut bool) {
+        if let Some(player) = self.player.clone() {
+            let p = player.lock().unwrap();
+            let mut time = self
+                .seeks
+                .target()
+                .unwrap_or_else(|| p.number("time-pos").unwrap_or(0.));
+            let duration = p.number("duration").unwrap_or(0.);
+            let controls = modern_ui::transport_row(ui, |ui| {
+                ui.spacing_mut().interact_size.y = 20.;
+                let compact = ui.available_width() < 460.;
+                ui.spacing_mut().item_spacing.x = if compact { 4. } else { 6. };
+                let volume_width = if compact { 40. } else { 72. };
+                let clock_font = egui::FontId::proportional(modern_ui::TYPE_SMALL);
+                let elapsed_text = format_time((time * 1000.) as u64);
+                let total_text = format_time((duration * 1000.) as u64);
+                let time_width = [&elapsed_text, &total_text]
+                    .into_iter()
+                    .map(|text| {
+                        ui.painter()
+                            .layout_no_wrap(
+                                text.clone(),
+                                clock_font.clone(),
+                                modern_ui::TEXT,
+                            )
+                            .size()
+                            .x
+                    })
+                    .fold(0_f32, f32::max)
+                    + 4.;
+                let rate_width = if compact { 42. } else { 54. };
+                let speed_width = rate_width + ui.spacing().item_spacing.x;
+                let seek_width = (ui.available_width() - speed_width
+                    - 3. * 20.
+                    - 2. * time_width
+                    - volume_width
+                    - 6. * ui.spacing().item_spacing.x)
+                    .max(24.);
+                let failed = self.playback_errors.contains_key(&id);
+                let paused = p.paused_intent();
+                let play = ui
+                    .add_enabled_ui(failed || p.ready(), |ui| {
+                        modern_ui::tracked_transport_icon(
+                            ui,
+                            &mut self.control_regions,
+                            if failed {
+                                icons::Glyph::Refresh
+                            } else if paused {
+                                icons::Glyph::Play
+                            } else {
+                                icons::Glyph::Pause
+                            },
+                            if failed {
+                                media_browser::ui_text!(msg_b8784c8dd563)
+                            } else if paused {
+                                media_browser::ui_text!(msg_c3396195e91c)
+                            } else {
+                                media_browser::ui_text!(msg_8d12fc0d4eb2)
+                            },
+                        )
+                    })
+                    .inner;
+                self.detail_layout.play_pause = Some(play.rect);
+                self.control_focused |= play.has_focus();
+                if play.clicked() {
+                    if failed {
+                        *next = Some(id);
+                    } else {
+                        *toggle_pause = true;
+                    }
+                }
+                let elapsed = ui.add_sized(
+                    egui::vec2(time_width, 20.),
+                    egui::Label::new(
+                        egui::RichText::new(elapsed_text)
+                            .font(clock_font.clone())
+                            .color(modern_ui::TEXT),
+                    ),
+                );
+                self.detail_layout.current_time = Some(elapsed.rect);
+                ui.spacing_mut().slider_width = seek_width;
+                let seek = ui.add_enabled(
+                    duration > 0.,
+                    super::modern_ui::QuietSlider(
+                        egui::Slider::new(&mut time, 0.0..=duration.max(0.001))
+                            .show_value(false),
+                    ),
+                );
+                self.detail_layout.seek = Some(seek.rect);
+                if (seek.hovered() || seek.dragged()) && duration > 0. && p.ready() && self.player_media == Some(id) {
+                    if let Some(prepared) = &self.prepared {
+                        if let Some(i) = prepared.lookup.get(&id) {
+                            let record = &prepared.snapshot.files[*i];
+                            let angle = self.video_turn(record);
+                            let generation = self.generation;
+                            self.preview.show(ui, &seek, duration, generation, record, angle);
+                        }
+                    }
+                }
+                self.control_regions.push(seek.rect);
+                self.control_focused |= seek.has_focus();
+                if seek.changed() {
+                    *slider_seek = Some(time);
+                }
+                let total = ui.add_sized(
+                    egui::vec2(time_width, 20.),
+                    egui::Label::new(
+                        egui::RichText::new(total_text)
+                            .font(clock_font)
+                            .color(modern_ui::MUTED),
+                    ),
+                );
+                self.detail_layout.total_time = Some(total.rect);
+                let mute = modern_ui::tracked_transport_icon(
+                    ui,
+                    &mut self.control_regions,
+                    if self.muted {
+                        icons::Glyph::Muted
+                    } else {
+                        icons::Glyph::Volume
+                    },
+                    if self.muted {
+                        media_browser::ui_text!(msg_8d01732e7477)
+                    } else {
+                        media_browser::ui_text!(msg_7db2e189ecb0)
+                    },
+                );
+                self.detail_layout.mute = Some(mute.rect);
+                self.control_focused |= mute.has_focus();
+                if mute.clicked() {
+                    self.muted = !self.muted;
+                    let _ = p.set("mute", if self.muted { "yes" } else { "no" });
+                }
+                ui.spacing_mut().slider_width = volume_width;
+                let volume_response = ui.add(super::modern_ui::QuietSlider(
+                    modern_ui::volume_slider(&mut self.volume),
+                ));
+                self.detail_layout.volume = Some(volume_response.rect);
+                self.volume_regions.push(volume_response.rect.union(mute.rect));
+                self.control_focused |= volume_response.has_focus();
+                self.control_regions.push(volume_response.rect);
+                if volume_response.double_clicked() { self.volume = 100.; }
+                if volume_response.changed() || volume_response.double_clicked() {
+                    self.volume_changed_at = Some(Instant::now());
+                    let _ = p.set("volume", &format!("{:.1}", self.volume));
+                }
+                modern_ui::volume_feedback(ui, volume_response.rect, self.volume, self.volume_changed_at,
+                    mute.hovered() || volume_response.hovered() || volume_response.dragged());
+                {
+                    let (rect, button) = ui.allocate_exact_size(egui::vec2(rate_width,20.),egui::Sense::click());
+                    let rate = format!("{}×", self.playback_speed);
+                    button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button,ui.is_enabled(),&rate));
+                    let changed=(self.playback_speed-1.).abs()>0.001;
+                    let accent=ui.visuals().selection.stroke.color;
+                    let fill = if button.hovered() || button.has_focus() {modern_ui::RAISED}
+                        else if changed {accent.gamma_multiply(0.22)} else {modern_ui::SURFACE};
+                    ui.painter().rect_filled(rect,modern_ui::CONTROL_RADIUS,fill);
+                    let ink=if changed {accent} else {modern_ui::TEXT};
+                    ui.painter().text(rect.center()-egui::vec2(if compact {0.} else {6.},0.),egui::Align2::CENTER_CENTER,rate,
+                        egui::FontId::proportional(if compact {11.}else{12.}),ink);
+                    if !compact {
+                        icons::paint_sized(ui.painter(),Rect::from_center_size(rect.right_center()-egui::vec2(8.,0.),egui::Vec2::splat(11.)),icons::Glyph::Down,ink,11.);
+                    }
+                    self.control_focused |= button.has_focus();
+                    let button=button.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(media_browser::ui_text!(speed_label));
+                    self.detail_layout.speed=Some(rect);
+                    self.control_regions.push(rect);
+                    egui::Popup::menu(&button).show(|ui|self.play_fields(ui));
+                }
+                let expand = modern_ui::tracked_transport_icon(
+                    ui,
+                    &mut self.control_regions,
+                    if self.video_fullscreen.is_some() { icons::Glyph::Restore } else { icons::Glyph::Expand },
+                    media_browser::ui_text!(msg_5745c2638d37),
+                );
+                self.detail_layout.expand = Some(expand.rect);
+                self.control_focused |= expand.has_focus();
+                if expand.clicked() {
+                    self.toggle_video_fullscreen();
+                }
+            });
+            drop(p);
+            self.apply_options();
+            self.detail_layout.transport = Some(controls.response.rect);
+            self.control_regions.push(controls.response.rect);
+        }
+    }
     fn fullscreen_video_detail(&mut self, ctx:&egui::Context, jobs:&mut Vec<ThumbJob>, prepared:&Arc<Prepared>, mut viewer:Viewer, record:&MediaRecord) {
         let screen=ctx.content_rect();
-        if ctx.input(|i| i.pointer.delta()!=Vec2::ZERO || i.pointer.any_pressed()) {
+        let transport_rect=Rect::from_min_max(screen.left_bottom()+egui::vec2(12.,-48.),screen.right_bottom()-egui::vec2(12.,12.));
+        if ctx.input(|i| i.pointer.delta()!=Vec2::ZERO || i.pointer.any_pressed() || i.pointer.any_released()) {
             self.video_fullscreen_activity=Instant::now();
         }
-        let chrome=self.video_fullscreen_activity.elapsed()<Duration::from_secs(2);
-        if chrome {ctx.request_repaint_after(Duration::from_secs(2).saturating_sub(self.video_fullscreen_activity.elapsed()));}
         let popup=egui::Popup::is_any_open(ctx) || self.workspace.is_open();
-        let mut next=None;let mut close=false;
+        let idle_after = Duration::from_secs(2);
+        let elapsed = self.video_fullscreen_activity.elapsed();
+        let chrome = elapsed < idle_after;
+        if chrome {
+            ctx.request_repaint_after(idle_after.saturating_sub(elapsed));
+        }
+        let mut next=None;let mut close=false;let mut slider_seek=None;let mut toggle_pause=false;
         egui::Modal::new(egui::Id::unique("fullscreen-video"))
+            .area(egui::Area::new(egui::Id::unique("fullscreen-video-surface")).order(egui::Order::Foreground).fixed_pos(screen.min).constrain(false).sense(egui::Sense::hover()))
             .frame(egui::Frame::new().fill(Color32::BLACK).inner_margin(0.))
             .show(ctx,|ui| {
                 ui.spacing_mut().item_spacing=Vec2::ZERO;
+                ui.set_clip_rect(screen);
+                ui.visuals_mut().widgets.active.bg_stroke=egui::Stroke::NONE;
+                ui.visuals_mut().widgets.hovered.bg_stroke=egui::Stroke::NONE;
+                ui.visuals_mut().selection.stroke=egui::Stroke::NONE;
                 let (canvas,response)=ui.allocate_exact_size(screen.size(),egui::Sense::click_and_drag());
                 self.detail_layout.canvas=Some(canvas);
                 let content=contain(canvas,self.video_size(record));
-                self.video_region=Some((viewer.id,content));
-                self.paint_video(ui,content);
+                if record.file.kind==MediaKind::Video {
+                    self.video_region=Some((viewer.id,content));self.paint_video(ui,content);
+                } else {
+                    self.paint_single_image(ui,ctx,canvas,screen,record,&mut viewer,&response,jobs);
+                }
                 response.context_menu(|ui|self.detail_context_menu(ui,record,&mut viewer,&mut next,&mut close));
                 if chrome {
                     self.detail_navigation(ui,canvas,canvas.center().y,viewer.id,prepared,&mut next);
                     self.video_fullscreen_button(ui,Rect::from_min_size(canvas.min,egui::vec2(canvas.width(),32.)));
                 }
+                if record.file.kind==MediaKind::Video {
+                    ui.painter().rect_filled(transport_rect,modern_ui::CONTROL_RADIUS,modern_ui::OVERLAY);
+                    let mut controls=ui.new_child(egui::UiBuilder::new().id_salt("fullscreen-transport")
+                        .max_rect(transport_rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                    // Only the canvas suppresses selection chrome. Sliders keep
+                    // the normal theme's visible active rail and focus feedback.
+                    controls.visuals_mut().selection.stroke=ctx.style_of(egui::Theme::Dark).visuals.selection.stroke;
+                    controls.visuals_mut().selection.bg_fill=ctx.style_of(egui::Theme::Dark).visuals.selection.bg_fill;
+                    controls.add_space(8.);
+                    self.detail_transport(&mut controls,viewer.id,&mut next,&mut slider_seek,&mut toggle_pause);
+                    self.control_regions.push(transport_rect);
+                }
                 close |= self.detail_close_corner(ui,Rect::from_min_size(canvas.min,egui::vec2(canvas.width(),32.)),chrome);
                 if !popup && !egui::Popup::is_any_open(ctx) {
                     let over_control=ctx.input(|i|i.pointer.interact_pos().is_some_and(|p|self.control_regions.iter().any(|r|r.contains(p))));
                     if !over_control && response.double_clicked() {close=true;}
-                    else if !over_control && response.clicked() && response.interact_pointer_pos().is_some_and(|p|content.contains(p)) {
+                    else if record.file.kind==MediaKind::Video && !over_control && response.clicked() && response.interact_pointer_pos().is_some_and(|p|content.contains(p)) {
                         self.toggle_detail_pause();
                     }
                 }
                 self.detail_preload(ctx,prepared,viewer.id,canvas,jobs);
             });
+        if toggle_pause {self.toggle_detail_pause();}
+        if let Some(time)=slider_seek {self.request_seek(time,true);}
         if next.is_some(){close=false;}
         if !close {self.detail_end_action(&mut viewer,prepared,&mut next);}
         self.detail=Some(viewer);
         if close {self.close_detail();} else if let Some(id)=next {self.open_detail(id);}
     }
-    pub(super) fn detail(&mut self, ctx: &egui::Context, jobs: &mut Vec<ThumbJob>) {
-        let Some(mut viewer) = self.detail.clone() else {
-            return;
-        };
-        let Some(prepared) = self.prepared.clone() else {
-            return;
-        };
-        let Some(index) = prepared.lookup.get(&viewer.id) else {
-            self.close_detail();
-            return;
-        };
-        let record = prepared.snapshot.files[*index].clone();
-        if self.presentation.mode != presentation_ui::Mode::Manual {
-            self.presentation.ensure_plan(&prepared);
-        }
-        self.presentation.ready = false;
-        self.presentation.tiles.clear();
-        self.detail_layout = DetailLayout::default();
-        let screen = ctx.content_rect();
-        if record.file.kind == MediaKind::Video && self.video_fullscreen.is_some() {
-            self.fullscreen_video_detail(ctx, jobs, &prepared, viewer, &record);
-            return;
-        }
-        let mut close = false;
-        let mut next = None;
-        let mut slider_seek = None;
-        let mut toggle_pause = false;
-        let popup_was_open = egui::Popup::is_any_open(ctx) || self.workspace.is_open();
-        let modal = egui::Modal::new(egui::Id::unique("viewer"))
-            .frame(
-                egui::Frame::new()
-                    .fill(Color32::from_rgb(10, 10, 12))
-                    .inner_margin(0.),
-            )
-            .show(ctx, |ui| {
-                ui.set_width(screen.width().max(300.));
-                ui.spacing_mut().item_spacing = egui::vec2(6., 3.);
-                ui.spacing_mut().interact_size.y = 22.;
-                ui.set_height(screen.height().max(200.));
-                let (header, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 32.),
-                    egui::Sense::hover(),
-                );
-                // Reserve stable space for playback controls and the virtualized filmstrip.
-                // Arrows share the image viewport's centre for every media type.
-                // Video transport height must not move the navigation targets.
-                let navigation_height = (ui.available_height() - 76.).max(40.);
-                let canvas_size = egui::vec2(
-                    ui.available_width(),
-                    (ui.available_height()
-                        - if record.file.kind == MediaKind::Video {
-                            VIDEO_FOOTER_HEIGHT
-                        } else {
-                            76.
-                        })
-                    .max(40.),
-                );
-                let (canvas, response) =
-                    ui.allocate_exact_size(canvas_size, egui::Sense::click_and_drag());
-                self.detail_layout.canvas = Some(canvas);
-                ui.painter().rect_filled(canvas, 8., Color32::BLACK);
-                response.context_menu(|ui| {
-                    self.detail_context_menu(ui, &record, &mut viewer, &mut next, &mut close);
-                });
-                if record.file.kind == MediaKind::Image
-                    && self.presentation.mode == presentation_ui::Mode::Group
-                {
-                    self.paint_collage(
-                        ui,
-                        canvas,
-                        &prepared,
-                        &mut viewer,
-                        jobs,
-                        &mut next,
-                        &mut close,
-                    );
-                } else if record.file.kind == MediaKind::Image {
+    fn paint_single_image(&mut self,ui:&mut egui::Ui,ctx:&egui::Context,canvas:Rect,screen:Rect,record:&MediaRecord,viewer:&mut Viewer,response:&egui::Response,jobs:&mut Vec<ThumbJob>) {
                     let animated = self.is_animated(&record);
                     if animated
                         && !self.trash_releasing()
@@ -265,7 +417,7 @@ impl Browser {
                                 }
                             }
                         }
-                        if response.dragged() {
+                        if response.dragged() && (!self.gestures.enabled || (viewer.zoom-1.).abs()>0.01) {
                             viewer.pan += ctx.input(|i| i.pointer.delta());
                         }
                         let rect =
@@ -358,6 +510,88 @@ impl Browser {
                             Color32::LIGHT_GRAY,
                         );
                     }
+    }
+    pub(super) fn detail(&mut self, ctx: &egui::Context, jobs: &mut Vec<ThumbJob>) {
+        let Some(mut viewer) = self.detail.clone() else {
+            return;
+        };
+        let Some(prepared) = self.prepared.clone() else {
+            return;
+        };
+        let Some(index) = prepared.lookup.get(&viewer.id) else {
+            self.close_detail();
+            return;
+        };
+        let record = prepared.snapshot.files[*index].clone();
+        if self.presentation.mode != presentation_ui::Mode::Manual {
+            self.presentation.ensure_plan(&prepared);
+        }
+        self.presentation.ready = false;
+        self.presentation.tiles.clear();
+        self.detail_layout = DetailLayout::default();
+        let screen = ctx.content_rect();
+        if self.video_fullscreen.is_some() {
+            self.fullscreen_video_detail(ctx, jobs, &prepared, viewer, &record);
+            return;
+        }
+        let mut close = false;
+        let mut next = None;
+        let mut slider_seek = None;
+        let mut toggle_pause = false;
+        let popup_was_open = egui::Popup::is_any_open(ctx) || self.workspace.is_open();
+        let modal = egui::Modal::new(egui::Id::unique("viewer"))
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(10, 10, 12))
+                    .inner_margin(0.),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(screen.width().max(300.));
+                ui.spacing_mut().item_spacing = egui::vec2(6., if record.file.kind == MediaKind::Video { 1. } else { 3. });
+                ui.spacing_mut().interact_size.y = 22.;
+                ui.set_height(screen.height().max(200.));
+                let (header, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 32.),
+                    egui::Sense::hover(),
+                );
+                // Reserve stable space for playback controls and the virtualized filmstrip.
+                // Arrows share the image viewport's centre for every media type.
+                // Video transport height must not move the navigation targets.
+                // Image/video item spacing differs (3pt/1pt); deriving the arrow
+                // centre from each canvas shifts it by1pt when switching media.
+                let navigation_top = header.bottom() + 3.;
+                let navigation_height = (screen.bottom() - 76. - navigation_top).max(40.);
+                let canvas_size = egui::vec2(
+                    ui.available_width(),
+                    (ui.available_height()
+                        - if record.file.kind == MediaKind::Video {
+                            VIDEO_FOOTER_HEIGHT
+                        } else {
+                            76.
+                        })
+                    .max(40.),
+                );
+                let (canvas, response) =
+                    ui.allocate_exact_size(canvas_size, egui::Sense::click_and_drag());
+                self.detail_layout.canvas = Some(canvas);
+                ui.painter().rect_filled(canvas, 8., Color32::BLACK);
+                response.context_menu(|ui| {
+                    self.detail_context_menu(ui, &record, &mut viewer, &mut next, &mut close);
+                });
+                if record.file.kind == MediaKind::Image
+                    && self.presentation.mode == presentation_ui::Mode::Group
+                {
+                    self.paint_collage(
+                        ui,
+                        canvas,
+                        &prepared,
+                        &mut viewer,
+                        jobs,
+                        &mut next,
+                        &mut close,
+                    );
+                } else if record.file.kind == MediaKind::Image {
+                    self.paint_single_image(ui,ctx,canvas,screen,&record,&mut viewer,&response,jobs);
                 } else {
                     // A cloud thumbnail may still be pending. Use the active
                     // decoder's aspect/rotation rather than a 16:9 hit rectangle.
@@ -385,157 +619,7 @@ impl Browser {
                         self.paint_video(ui, painted);
                     }
                     paint_detail_footer(ui, canvas, screen);
-                    if let Some(player) = self.player.clone() {
-                        let p = player.lock().unwrap();
-                        let mut time = self
-                            .seeks
-                            .target()
-                            .unwrap_or_else(|| p.number("time-pos").unwrap_or(0.));
-                        let duration = p.number("duration").unwrap_or(0.);
-                        let controls = modern_ui::transport_row(ui, |ui| {
-                            ui.spacing_mut().interact_size.y = 24.;
-                            let compact = ui.available_width() < 460.;
-                            ui.spacing_mut().item_spacing.x = if compact { 4. } else { 6. };
-                            let volume_width = if compact { 40. } else { 72. };
-                            let clock_font = egui::FontId::proportional(modern_ui::TYPE_SMALL);
-                            let elapsed_text = format_time((time * 1000.) as u64);
-                            let total_text = format_time((duration * 1000.) as u64);
-                            let time_width = [&elapsed_text, &total_text]
-                                .into_iter()
-                                .map(|text| {
-                                    ui.painter()
-                                        .layout_no_wrap(
-                                            text.clone(),
-                                            clock_font.clone(),
-                                            modern_ui::TEXT,
-                                        )
-                                        .size()
-                                        .x
-                                })
-                                .fold(0_f32, f32::max)
-                                + 4.;
-                            let seek_width = (ui.available_width()
-                                - 3. * 24.
-                                - 2. * time_width
-                                - volume_width
-                                - 6. * ui.spacing().item_spacing.x)
-                                .max(24.);
-                            let failed = self.playback_errors.contains_key(&viewer.id);
-                            let paused = p.paused_intent();
-                            let play = ui
-                                .add_enabled_ui(failed || p.ready(), |ui| {
-                                    modern_ui::tracked_transport_icon(
-                                        ui,
-                                        &mut self.control_regions,
-                                        if failed {
-                                            icons::Glyph::Refresh
-                                        } else if paused {
-                                            icons::Glyph::Play
-                                        } else {
-                                            icons::Glyph::Pause
-                                        },
-                                        if failed {
-                                            media_browser::ui_text!(msg_b8784c8dd563)
-                                        } else if paused {
-                                            media_browser::ui_text!(msg_c3396195e91c)
-                                        } else {
-                                            media_browser::ui_text!(msg_8d12fc0d4eb2)
-                                        },
-                                    )
-                                })
-                                .inner;
-                            self.detail_layout.play_pause = Some(play.rect);
-                            self.control_focused |= play.has_focus();
-                            if play.clicked() {
-                                if failed {
-                                    next = Some(viewer.id);
-                                } else {
-                                    toggle_pause = true;
-                                }
-                            }
-                            let elapsed = ui.add_sized(
-                                egui::vec2(time_width, 24.),
-                                egui::Label::new(
-                                    egui::RichText::new(elapsed_text)
-                                        .font(clock_font.clone())
-                                        .color(modern_ui::TEXT),
-                                ),
-                            );
-                            self.detail_layout.current_time = Some(elapsed.rect);
-                            ui.spacing_mut().slider_width = seek_width;
-                            let seek = ui.add_enabled(
-                                duration > 0.,
-                                super::modern_ui::QuietSlider(
-                                    egui::Slider::new(&mut time, 0.0..=duration.max(0.001))
-                                        .show_value(false),
-                                ),
-                            );
-                            self.detail_layout.seek = Some(seek.rect);
-                            self.control_regions.push(seek.rect);
-                            self.control_focused |= seek.has_focus();
-                            if seek.changed() {
-                                slider_seek = Some(time);
-                            }
-                            let total = ui.add_sized(
-                                egui::vec2(time_width, 24.),
-                                egui::Label::new(
-                                    egui::RichText::new(total_text)
-                                        .font(clock_font)
-                                        .color(modern_ui::MUTED),
-                                ),
-                            );
-                            self.detail_layout.total_time = Some(total.rect);
-                            let mute = modern_ui::tracked_transport_icon(
-                                ui,
-                                &mut self.control_regions,
-                                if self.muted {
-                                    icons::Glyph::Muted
-                                } else {
-                                    icons::Glyph::Volume
-                                },
-                                if self.muted {
-                                    media_browser::ui_text!(msg_8d01732e7477)
-                                } else {
-                                    media_browser::ui_text!(msg_7db2e189ecb0)
-                                },
-                            );
-                            self.detail_layout.mute = Some(mute.rect);
-                            self.control_focused |= mute.has_focus();
-                            if mute.clicked() {
-                                self.muted = !self.muted;
-                                let _ = p.set("mute", if self.muted { "yes" } else { "no" });
-                            }
-                            ui.spacing_mut().slider_width = volume_width;
-                            let volume_response = ui.add(super::modern_ui::QuietSlider(
-                                egui::Slider::new(&mut self.volume, 0.0..=400.).show_value(false),
-                            ));
-                            self.detail_layout.volume = Some(volume_response.rect);
-                            self.control_focused |= volume_response.has_focus();
-                            self.control_regions.push(volume_response.rect);
-                            volume_response
-                                .clone()
-                                .on_hover_text(media_browser::ui_format!(
-                                    msg_f1c807b2b743,
-                                    self.volume
-                                ));
-                            if volume_response.changed() {
-                                let _ = p.set("volume", &format!("{:.1}", self.volume));
-                            }
-                            let expand = modern_ui::tracked_transport_icon(
-                                ui,
-                                &mut self.control_regions,
-                                icons::Glyph::Expand,
-                                media_browser::ui_text!(msg_5745c2638d37),
-                            );
-                            self.detail_layout.expand = Some(expand.rect);
-                            self.control_focused |= expand.has_focus();
-                            if expand.clicked() {
-                                self.toggle_video_fullscreen();
-                            }
-                        });
-                        self.detail_layout.transport = Some(controls.response.rect);
-                        self.control_regions.push(controls.response.rect);
-                    }
+                    self.detail_transport(ui, viewer.id, &mut next, &mut slider_seek, &mut toggle_pause);
                 }
                 if record.file.kind == MediaKind::Image {
                     paint_detail_footer(ui, canvas, screen);
@@ -556,7 +640,7 @@ impl Browser {
                 self.detail_navigation(
                     ui,
                     canvas,
-                    canvas.top() + navigation_height / 2.,
+                    navigation_top + navigation_height / 2.,
                     viewer.id,
                     &prepared,
                     &mut next,
@@ -642,11 +726,7 @@ impl Browser {
         next: &mut Option<MediaId>,
         close: &mut bool,
     ) {
-        let index = prepared
-            .view
-            .sequence
-            .iter()
-            .position(|id| *id == record.id)
+        let index = prepared.position(record.id)
             .unwrap_or(0)
             + 1;
         let count = format!("{index} / {}", prepared.view.sequence.len());
@@ -656,6 +736,9 @@ impl Browser {
             .file_name()
             .unwrap_or_default()
             .to_string_lossy();
+        let name = if record.file.kind == MediaKind::Video && (self.playback_speed - 1.).abs() > 0.001 {
+            format!("{name} · {:.2}×", self.playback_speed)
+        } else { name.into_owned() };
         let folder = record
             .file
             .parent
@@ -673,7 +756,7 @@ impl Browser {
                 .id_salt("detail-title-bar")
                 .max_rect(Rect::from_min_max(
                     canvas.min + egui::vec2(6., 0.),
-                    canvas.max - egui::vec2(if record.file.kind == MediaKind::Video {108.} else {40.}, 0.),
+                    canvas.max - egui::vec2(108., 0.),
                 ))
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
@@ -701,8 +784,8 @@ impl Browser {
             .x
             + 8.;
         let available = (bar.available_width() - progress_width - 12.).max(40.);
-        let folder_width = (available * 0.28).clamp(50., 240.);
-        let title_width = (available - folder_width - 6.).max(20.);
+        let folder_width = if available < 310. {0.} else {(available * 0.24).min(215.)};
+        let title_width = (available - folder_width - if folder_width>0. {6.} else {0.}).max(20.);
         let title = bar
             .allocate_ui_with_layout(
                 egui::vec2(title_width, 28.),
@@ -710,7 +793,7 @@ impl Browser {
                 |ui| {
                     ui.set_min_width(title_width);
                     ui.add(
-                        egui::Label::new(egui::RichText::new(name.as_ref()).size(13.))
+                        egui::Label::new(egui::RichText::new(name.as_str()).size(13.))
                             .halign(egui::Align::Min)
                             .truncate()
                             .sense(egui::Sense::click_and_drag()),
@@ -722,9 +805,9 @@ impl Browser {
             bar.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
-        title.clone().on_hover_text(name.as_ref());
+        title.clone().on_hover_text(name.as_str());
         title.context_menu(|ui| self.detail_context_menu(ui, record, viewer, next, close));
-        {
+        if folder_width>0. {
             let directory = bar
                 .allocate_ui_with_layout(
                     egui::vec2(folder_width, 28.),
@@ -749,13 +832,10 @@ impl Browser {
                 .on_hover_text(display_path(&record.file.parent));
             directory.context_menu(|ui| self.detail_context_menu(ui, record, viewer, next, close));
         }
-        bar.add_sized(
-            egui::vec2(progress_width, 28.),
-            egui::Label::new(egui::RichText::new(count).size(11.).color(modern_ui::MUTED)),
-        );
-        if record.file.kind == MediaKind::Video {
-            self.video_fullscreen_button(ui, canvas);
-        }
+        let (badge,_) = bar.allocate_exact_size(egui::vec2(progress_width,21.),egui::Sense::hover());
+        bar.painter().rect_filled(badge,7.,modern_ui::SURFACE);
+        bar.painter().text(badge.center(),egui::Align2::CENTER_CENTER,count,egui::FontId::proportional(11.),modern_ui::TEXT);
+        self.video_fullscreen_button(ui, canvas);
         *close |= self.detail_close_corner(ui,canvas,true);
         self.detail_layout.header = Some(canvas);
         self.control_regions.push(canvas);
@@ -787,7 +867,7 @@ impl Browser {
             if let Some(next) =
                 self.detail_target(prepared, current, 1, self.presentation.prefs.repeat, false)
             {
-                for id in self.presentation.ids(next) {
+                for &id in self.presentation.ids(prepared, &next) {
                     if let Some(record) = prepared
                         .lookup
                         .get(&id)
@@ -803,11 +883,14 @@ impl Browser {
             }
         }
         let sequence = &prepared.view.sequence;
-        let Some(index) = sequence.iter().position(|id| *id == current) else {
+        let Some(index) = prepared.position(current) else {
             return;
         };
+        let backward = self.presentation.mode == presentation_ui::Mode::Manual
+            && index > 0 && (self.detail_backward || index + 1 == sequence.len());
+        let adjacent = if backward { index - 1 } else { index + 1 };
         if let Some(record) = sequence
-            .get(index + 1)
+            .get(adjacent)
             .and_then(|id| prepared.lookup.get(id))
             .map(|i| &prepared.snapshot.files[*i])
         {
@@ -839,13 +922,14 @@ impl Browser {
                 }
             }
         }
-        // The next video can follow an image: the EOF Next policy skips images.
-        let next_video = sequence
-            .iter()
-            .skip(index + 1)
-            .filter_map(|id| prepared.lookup.get(id))
-            .map(|i| &prepared.snapshot.files[*i])
-            .find(|r| r.file.kind == MediaKind::Video);
+        // Reuse the single bounded worker for the likely direction.
+        let next_video = if backward {
+            prepared.previous_video_before(index).or_else(|| prepared.next_video_after(index))
+        } else {
+            prepared.next_video_after(index)
+        }
+            .and_then(|id| prepared.lookup.get(&id))
+            .map(|i| &prepared.snapshot.files[*i]);
         if let Some(record) = next_video {
             let ctx = ctx.clone();
             self.video_prefetch.request(
@@ -935,18 +1019,18 @@ impl Browser {
         next: &mut Option<MediaId>,
     ) {
         let sequence = &prepared.view.sequence;
-        let current = sequence.iter().position(|id| *id == viewer.id).unwrap_or(0);
+        let current = prepared.position(viewer.id).unwrap_or(0);
         let compact = prepared.lookup.get(&viewer.id)
             .is_some_and(|i| prepared.snapshot.files[*i].file.kind == MediaKind::Video);
-        let stride = if compact {44.} else {84.};
-        let image_height = if compact {24.} else {52.};
+        let stride = if compact {40.*16./9.+8.} else {84.};
+        let image_height = if compact {40.} else {52.};
         let viewport_width = ui.available_width();
         let padding = ((viewport_width - stride) / 2.).max(0.);
         let mut strip = egui::ScrollArea::horizontal()
             .id_salt("detail-filmstrip")
             .wheel_scroll_multiplier(egui::vec2(0., 0.))
             .auto_shrink([false, false])
-            .max_height(if compact {30.} else {64.});
+            .max_height(if compact {42.} else {64.});
         if viewer.center_thumbnail {
             strip = strip.horizontal_scroll_offset(current as f32 * stride);
             viewer.center_thumbnail = false;
@@ -954,36 +1038,49 @@ impl Browser {
         let output = strip.show_viewport(ui, |ui, viewport| {
             ui.set_min_size(egui::vec2(
                 (2. * padding + sequence.len() as f32 * stride).max(viewport_width),
-                image_height + 4.,
+                image_height + if compact {2.} else {4.},
             ));
             let origin = ui.min_rect().min;
             let start = ((viewport.left() - padding) / stride).floor().max(0.) as usize;
             let end =
                 (((viewport.right() - padding) / stride).ceil() as usize + 1).min(sequence.len());
+            let mut pending = Vec::new();
             for (index, id) in sequence.iter().enumerate().take(end).skip(start) {
                 let Some(record_index) = prepared.lookup.get(id) else {
                     continue;
                 };
                 let record = &prepared.snapshot.files[*record_index];
                 let rect = Rect::from_min_size(
-                    origin + egui::vec2(padding + index as f32 * stride + 4., 2.),
+                    origin + egui::vec2(padding + index as f32 * stride + 4., if compact {1.} else {2.}),
                     egui::vec2(stride - 8., image_height),
                 );
+                // Keep the hit grid fixed while the current cover grows into the gutters.
+                let selected = *id == viewer.id;
                 let response = ui.allocate_rect(rect, egui::Sense::click());
                 self.detail_layout.thumbnails.push((*id, rect));
                 self.control_regions.push(rect);
                 self.control_focused |= response.has_focus();
-                ui.painter()
-                    .rect_filled(rect, modern_ui::CONTROL_RADIUS, modern_ui::SURFACE);
-                let job = self.job(record, 256, 1);
-                let key = job.key();
-                if let Some(texture) = self.texture(&key) {
-                    let content = contain(rect.shrink(3.), texture.size_vec2());
+                let rect = if selected {
+                    rect.expand2(egui::vec2(4., if compact { 1. } else { 2. }))
+                } else { rect.shrink(1.) };
+                ui.painter().rect_filled(rect, modern_ui::CONTROL_RADIUS,
+                    if selected { ui.visuals().selection.bg_fill } else { modern_ui::SURFACE });
+                let key = ThumbnailKey::resolve(&mut self.thumbnail_keys, record, 256);
+                // Keep the same texture preference, checking residency every frame.
+                let texture = self.texture(&key).or_else(|| {
+                    [512, 1024].into_iter().find_map(|bucket| {
+                        let larger = ThumbnailKey::resolve(&mut self.thumbnail_keys, record, bucket);
+                        self.texture(&larger)
+                    })
+                });
+                if let Some(texture) = texture {
+                    let content = contain(if compact || selected { rect } else { rect.shrink(3.) }, texture.size_vec2());
+                    self.detail_layout.thumbnail_images.push((*id,content));
                     ui.painter().image(
                         texture.id(),
                         content,
                         Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
-                        Color32::WHITE,
+                        if selected || response.hovered() { Color32::WHITE } else { Color32::from_gray(176) },
                     );
                 } else if let Some(error) = self.failures.get(&key) {
                     ui.painter().text(
@@ -995,7 +1092,7 @@ impl Browser {
                     );
                     response.clone().on_hover_text(error);
                 } else {
-                    jobs.push(job);
+                    pending.push((index.abs_diff(current), self.job(record, 256, 1)));
                     ui.painter().text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
@@ -1023,11 +1120,11 @@ impl Browser {
                         Color32::WHITE,
                     );
                 }
-                if *id == viewer.id {
+                if selected {
                     ui.painter().rect_stroke(
                         rect,
                         5.,
-                        egui::Stroke::new(2., self.workspace.appearance.accent()),
+                        egui::Stroke::new(2.5, self.workspace.appearance.accent()),
                         egui::StrokeKind::Inside,
                     );
                 }
@@ -1054,6 +1151,8 @@ impl Browser {
                     *next = Some(*id);
                 }
             }
+            pending.sort_by_key(|(distance, _)| *distance);
+            jobs.extend(pending.into_iter().map(|(_, job)| job));
         });
         // The entire strip, including gaps and scrollbar, is a control, never a backdrop.
         self.detail_layout.strip = Some(output.inner_rect);
@@ -1071,6 +1170,7 @@ impl Browser {
         ui.set_min_width(220.);
         modern_ui::quiet_menu(ui);
         self.favorite_menu(ui, &record.file.path);
+        self.file_menu(ui,record);
         self.shortcut_settings(ui);
         self.presentation_menu(ui);
         ui.separator();
@@ -1152,6 +1252,7 @@ impl Browser {
                 }
             }
         } else {
+            self.play_options(ui);
             self.video_rotation_menu(ui, record);
             ui.separator();
             if ui
@@ -1192,7 +1293,7 @@ impl Browser {
             if ui
                 .add(
                     modern_ui::MenuAction::new(media_browser::ui_text!(msg_3cf0d9e7fb39))
-                        .icon(icons::Glyph::Refresh),
+                        .icon(icons::Glyph::Refresh).key("Home"),
                 )
                 .clicked()
             {
@@ -1219,7 +1320,7 @@ impl Browser {
         if ui
             .add(
                 modern_ui::MenuAction::new(media_browser::ui_text!(msg_3e11925eb6cf))
-                    .icon(icons::Glyph::Copy),
+                    .icon(icons::Glyph::Link),
             )
             .clicked()
         {
@@ -1238,7 +1339,7 @@ impl Browser {
             }
             ui.close();
         }
-        if ui
+        let delete_action = ui
             .add(
                 modern_ui::MenuAction::new(
                     egui::RichText::new(media_browser::ui_text!(msg_5954acf17787))
@@ -1247,9 +1348,9 @@ impl Browser {
                 .icon(icons::Glyph::Trash)
                 .danger()
                 .key("Delete"),
-            )
-            .clicked()
-        {
+            );
+        if let Some(smoke)=&mut self.daily_smoke {smoke.delete_action=Some(delete_action.rect);}
+        if delete_action.clicked() {
             self.begin_trash();
             ui.close();
         }
@@ -1279,6 +1380,7 @@ impl Browser {
         prepared: &Prepared,
         next: &mut Option<MediaId>,
     ) {
+        if self.actions.modal() { return; }
         if self.presentation.mode != presentation_ui::Mode::Manual {
             let ctx = self.ctx.clone();
             self.presentation_tick(&ctx, viewer, prepared, next);
@@ -1319,21 +1421,7 @@ impl Browser {
         viewer.end_handled = true;
         match self.video_end_action {
             VideoEndAction::Next => {
-                let position = prepared
-                    .view
-                    .sequence
-                    .iter()
-                    .position(|id| *id == viewer.id);
-                *next = position.and_then(|pos| {
-                    prepared.view.sequence[pos + 1..]
-                        .iter()
-                        .find(|id| {
-                            prepared.lookup.get(id).is_some_and(|i| {
-                                prepared.snapshot.files[*i].file.kind == MediaKind::Video
-                            })
-                        })
-                        .copied()
-                });
+                *next = prepared.position(viewer.id).and_then(|pos| prepared.next_video_after(pos));
                 if let Some(id) = next {
                     self.positions.remove(id);
                 } else {

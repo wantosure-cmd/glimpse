@@ -92,13 +92,10 @@ impl Browser {
         let Some(position) = position else {
             return;
         };
-        if let Some(record) = self
-            .snapshot
-            .as_ref()
-            .and_then(|s| s.files.iter().find(|r| r.id == id))
-        {
-            self.positions
-                .insert(id, (record.file.fingerprint.clone(), position));
+        // The snapshot may already describe a replacement at the same path.
+        // Only the version loaded by this player owns the observed time.
+        if let Some(version) = &self.player_version {
+            self.positions.insert(id, (version.clone(), position));
         }
     }
 
@@ -110,10 +107,20 @@ impl Browser {
         if self.trash_releasing() || self.trash_blocks_media(record.id) {
             return Err(media_browser::ui_text!(msg_21e9b02cc82e).into());
         }
+        let result = self.activate_video_inner(record, detail);
+        if let Err(error) = &result {
+            // Initialization can fail before player_media exists. Keep the error
+            // with its requested source/version instead of only transient status.
+            self.playback_errors.insert(record.id, (record.file.fingerprint.clone(), error.clone()));
+        }
+        result
+    }
+    fn activate_video_inner(&mut self, record: &MediaRecord, detail: bool) -> Result<(), String> {
         if self.player_media != Some(record.id) {
             self.remember_position();
         }
-        if self.player.is_none() {
+        let new_renderer = self.player.is_none();
+        if new_renderer {
             self.player = Some(Arc::new(Mutex::new(Player::new(
                 Some(self.proc.clone()),
                 Some(self.ctx.clone()),
@@ -136,7 +143,10 @@ impl Browser {
                 p.set(key, &value)?;
             }
             p.set("video-rotate", &self.video_turn(record).to_string())?;
-            p.load(&record.file.path)?;
+            p.set("audio-delay", "0")?;
+            p.set("sub-delay", "0")?;
+            self.actions.delay = [0;2];
+            p.load_sized(&record.file.path, record.width.zip(record.height))?;
             self.seeks.begin_load(record.id);
             self.seek_flight = None;
             self.resume_pending = self
@@ -153,11 +163,16 @@ impl Browser {
         p.set("loop-file", if detail { "no" } else { "inf" })?;
         p.set("mute", if self.muted { "yes" } else { "no" })?;
         p.set("volume", &format!("{:.1}", self.volume))?;
+        p.set("speed", &self.playback_speed.to_string())?;
         if self.resume_pending.is_none() {
             let paused = detail
                 && self.presentation.mode != presentation_ui::Mode::Manual
                 && !self.presentation.playing;
-            p.set("pause", if paused { "yes" } else { "no" })?;
+            if new_renderer && !paused {
+                p.arm_initial_autoplay();
+            } else {
+                p.set("pause", if paused { "yes" } else { "no" })?;
+            }
         }
         self.preview_active = if detail { None } else { Some(record.id) };
         self.preview_idle = None;
@@ -202,6 +217,53 @@ impl Browser {
         }
     }
 
+    pub(super) fn video_shortcut(&mut self, action: media_browser::shortcuts::VideoShortcut) {
+        use media_browser::shortcuts::{VideoShortcut as Key, normalized_speed};
+        let Some(player) = self.player.clone() else { return; };
+        let result: Result<String, String> = (|| {
+            match action {
+                Key::Seek(seconds) => { self.request_seek(seconds, false); return Ok(self.status.clone()); }
+                Key::Frame => {
+                    let p = player.lock().unwrap();
+                    if !p.ready() || self.resume_starting || self.seek_flight.is_some() { return Ok(self.status.clone()); }
+                    p.set("pause", "yes")?;
+                    p.cmd(&["frame-step"])?;
+                    self.presentation.playing = false;
+                    Ok(media_browser::ui_text!(frame_next).into())
+                }
+                Key::Restart => {
+                    self.resume_pending = None; self.resume_starting = false; self.restore_flight = false;
+                    self.resume_pause_override = None; self.seek_flight = None; self.seeks.cancel();
+                    if let Some(id) = self.player_media { self.positions.remove(&id); }
+                    self.request_seek(0., true);
+                    player.lock().unwrap().set("pause", "no")?;
+                    return Ok(self.status.clone());
+                }
+                Key::Speed(_) | Key::ResetSpeed => {
+                    let rate = match action { Key::Speed(delta) => normalized_speed(self.playback_speed + delta), _ => 1. };
+                    player.lock().unwrap().set("speed", &rate.to_string())?;
+                    self.playback_speed = rate;
+                    Ok(media_browser::ui_format!(video_speed_notice, speed=rate))
+                }
+                Key::Volume(delta) => {
+                    let volume = (self.volume + delta).clamp(0., 400.);
+                    player.lock().unwrap().set("volume", &volume.to_string())?;
+                    self.volume = volume;
+                    self.volume_changed_at = Some(Instant::now());
+                    Ok(media_browser::ui_format!(video_volume_notice, volume=volume))
+                }
+                Key::ToggleMute => {
+                    let muted = !self.muted;
+                    player.lock().unwrap().set("mute", if muted { "yes" } else { "no" })?;
+                    self.muted = muted;
+                    Ok(if muted { media_browser::ui_text!(video_muted_notice) } else { media_browser::ui_text!(video_unmuted_notice) }.into())
+                }
+            }
+        })();
+        self.status = result.unwrap_or_else(|error| error);
+        if let Some(id) = self.player_media { self.seek_notice = Some((id, self.status.clone(), Instant::now())); }
+        self.ctx.request_repaint();
+    }
     pub(super) fn playback_tick(&mut self, ctx: &egui::Context) {
         let Some(player) = self.player.clone() else {
             return;
@@ -209,7 +271,7 @@ impl Browser {
         let p = player.lock().unwrap();
         let ready = p.ready();
         let load_error =
-            p.error().or_else(|| {
+            p.error().or_else(|| p.check_initial_autoplay(ctx).err()).or_else(|| {
                 (!ready
                     && self.load_started.is_some_and(|since| {
                         since.elapsed()
@@ -243,8 +305,12 @@ impl Browser {
             self.restore_flight = false;
             return;
         }
-        if !ready && self.load_started.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(50));
+        // libmpv render wakeups do not cover asynchronous property notifications.
+        // Poll promptly only during startup, then return to the normal cadence.
+        if self.player_media.is_some() && (self.load_started.is_some() || p.load_age() < Duration::from_millis(200))
+            && !p.has_presented_frame() && p.error().is_none() {
+            let delay = if p.load_age() < Duration::from_millis(200) { 5 } else { 50 };
+            ctx.request_repaint_after(Duration::from_millis(delay));
         }
         if ready {
             self.load_started = None;
@@ -351,11 +417,13 @@ impl Browser {
             self.preview_idle = Some(Instant::now());
         }
         if candidate != self.hover_candidate.map(|(id, _)| id) {
+            self.video_prefetch.cancel();
             self.hover_candidate = candidate.map(|id| (id, Instant::now()));
         }
         if let Some((id, since)) = self.hover_candidate {
             if self.preview_active != Some(id) {
                 if since.elapsed() >= Duration::from_millis(400) {
+                    self.video_prefetch.cancel();
                     self.last_hover_delay_ms = Some(since.elapsed().as_secs_f64() * 1000.);
                     let record = self
                         .prepared
@@ -370,9 +438,23 @@ impl Browser {
                         ctx.request_repaint();
                     }
                 } else {
-                    ctx.request_repaint_after(
-                        Duration::from_millis(400).saturating_sub(since.elapsed()),
-                    );
+                    // Use the stable part of the existing hover delay for local I/O.
+                    let elapsed = since.elapsed();
+                    if elapsed >= Duration::from_millis(160) {
+                        if let Some(p) = &self.prepared
+                            && !media_browser::media_path::virtual_hint(&p.snapshot.root)
+                            && self.trash_operation.is_none() && self.rotation.is_none()
+                            && self.player_media != Some(id)
+                            && let Some(i) = p.lookup.get(&id)
+                        {
+                            let file = &p.snapshot.files[*i].file;
+                            let wake = ctx.clone();
+                            self.video_prefetch.preview(file.path.clone(), file.fingerprint.clone(), move || wake.request_repaint());
+                        }
+                    } else {
+                        ctx.request_repaint_after(Duration::from_millis(160) - elapsed);
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(400).saturating_sub(elapsed));
                 }
             }
         }
@@ -403,7 +485,7 @@ impl Browser {
         self.was_focused = raw.focused;
         self.routed_zoom = 0.;
         let mut pointer = ctx.input(|i| i.pointer.hover_pos());
-        let blocked = self.workspace.is_open()
+        let mut blocked = self.actions.modal() || self.workspace.is_open()
             || self.features.cleanup_blocks_input()
             || !raw.focused
             || ctx.text_edit_focused()
@@ -452,6 +534,25 @@ impl Browser {
             }
             if matches!(&event, egui::Event::PointerGone) {
                 pointer = None;
+            }
+            if !blocked && pointer.is_some_and(|pos| self.volume_regions.iter().any(|r|r.contains(pos))) {
+                if let egui::Event::MouseWheel {unit, delta, ..}=&event {
+                    if delta.y!=0. {
+                        let steps=match unit {egui::MouseWheelUnit::Line=>delta.y, egui::MouseWheelUnit::Point=>delta.y/40., egui::MouseWheelUnit::Page=>delta.y.signum()};
+                        self.volume=(self.volume+steps*5.).clamp(0.,400.);
+                        self.volume_changed_at = Some(Instant::now());
+                        if let Some(p)=&self.player {let _=p.lock().unwrap().set("volume",&self.volume.to_string());}
+                        ctx.request_repaint();
+                        continue;
+                    }
+                }
+            }
+            if !blocked && matches!(&event,egui::Event::Key{key:egui::Key::F2,pressed:true,modifiers,..} if modifiers.is_none()) {
+                if first_key { self.rename_current(); blocked = self.actions.modal(); }
+                continue;
+            }
+            if !blocked && matches!(&event,egui::Event::Key{key:egui::Key::D,pressed:true,modifiers,..} if (modifiers.ctrl || modifiers.command) && !modifiers.alt && !modifiers.shift) {
+                if first_key {self.favorite_shortcut();}continue;
             }
             // egui-winit translates actual Ctrl+C / Ctrl+X to semantic events.
             // Leave text editors and dialogs to handle their own clipboard.
@@ -505,9 +606,8 @@ impl Browser {
                             if let Some(path) = self.selected_folders.iter().next().cloned() {
                                 self.schedule_folder_delete(&path);
                             }
-                        } else {
-                            self.begin_trash();
                         }
+                        self.begin_trash();
                     }
                     continue;
                 }
@@ -522,6 +622,16 @@ impl Browser {
                     })
                     .unwrap_or(false)
             });
+            if self.detail.is_some() && !image_detail && !blocked && (!self.control_focused || matches!(&event,egui::Event::Key{key:egui::Key::F,..})) {
+                if let egui::Event::Key { key, modifiers, pressed: true, .. } = &event {
+                    if let Some(action) = media_browser::shortcuts::video_shortcut(*key, *modifiers) {
+                        let continuous = matches!(action, media_browser::shortcuts::VideoShortcut::Seek(_)
+                            | media_browser::shortcuts::VideoShortcut::Volume(_) | media_browser::shortcuts::VideoShortcut::Speed(_));
+                        if first_key || continuous { self.video_shortcut(action); }
+                        continue;
+                    }
+                }
+            }
             let hit = if self.detail.is_some()
                 && self
                     .detail_layout
@@ -620,10 +730,10 @@ impl Browser {
                     Some(Input::Previous)
                 }
                 egui::Event::Key {
-                    key, pressed: true, ..
+                    key, modifiers, pressed: true, ..
                 } => match key {
-                    egui::Key::ArrowLeft => Some(Input::Previous),
-                    egui::Key::ArrowRight => Some(Input::Next),
+                    egui::Key::ArrowLeft if !modifiers.any() => Some(Input::Previous),
+                    egui::Key::ArrowRight if !modifiers.any() => Some(Input::Next),
                     egui::Key::Space => Some(Input::TogglePause),
                     egui::Key::F11 => Some(Input::Fullscreen),
                     egui::Key::Escape => Some(Input::Escape),
@@ -716,12 +826,10 @@ impl Browser {
                 }
                 Action::TogglePause => self.toggle_detail_pause(),
                 Action::Fullscreen => {
-                    let video = self.detail.as_ref().is_some_and(|d| self.prepared.as_ref()
-                        .and_then(|p| p.lookup.get(&d.id).map(|i| p.snapshot.files[*i].file.kind)) == Some(MediaKind::Video));
-                    if video { self.toggle_video_fullscreen(); }
+                    if self.detail.is_some() { self.toggle_video_fullscreen(); }
                     else {
                         self.fullscreen = !self.fullscreen;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+                        self.apply_fullscreen(self.fullscreen);
                     }
                 }
                 Action::Escape => {
@@ -729,7 +837,7 @@ impl Browser {
                         self.exit_video_fullscreen();
                     } else if self.fullscreen {
                         self.fullscreen = false;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                        self.apply_fullscreen(false);
                     } else {
                         self.close_detail();
                     }

@@ -1,6 +1,6 @@
 //! Optional mixed-media slideshow. Manual viewing and its EOF policy stay separate.
 use super::*;
-use media_browser::presentation::{self, Clock, Item, Page, Preferences};
+use media_browser::presentation::{self, Clock, Preferences};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Mode {
@@ -14,7 +14,7 @@ pub(super) struct Presentation {
     pub playing: bool,
     pub ready: bool,
     pub tiles: Vec<(MediaId, Rect)>,
-    plan: Vec<Page>,
+    plan: Vec<std::ops::Range<usize>>,
     key: Option<(u64, usize)>,
     clock: Clock,
 }
@@ -41,29 +41,28 @@ impl Presentation {
         if self.key == Some((prepared.revision, size)) {
             return;
         }
-        let items: Vec<_> = prepared
-            .view
-            .sequence
-            .iter()
-            .filter_map(|id| prepared.lookup.get(id))
-            .map(|i| {
-                let r = &prepared.snapshot.files[*i];
-                Item {
-                    id: r.id,
-                    kind: r.file.kind,
-                    parent: r.file.parent.clone(),
-                }
-            })
-            .collect();
-        self.plan = presentation::pages(&items, size);
+        if self.mode != Mode::Group {
+            self.plan.clear();
+            self.key = Some((prepared.revision, size));
+            return;
+        }
+        let sequence = &prepared.view.sequence;
+        self.plan = presentation::page_ranges(sequence.len(), size, |i| {
+            let file = &prepared.snapshot.files[prepared.lookup[&sequence[i]]].file;
+            (file.kind, file.parent.as_path())
+        });
         self.key = Some((prepared.revision, size));
     }
-    pub fn ids(&self, id: MediaId) -> Vec<MediaId> {
-        self.plan
-            .iter()
-            .find(|p| p.ids.contains(&id))
-            .map(|p| p.ids.clone())
-            .unwrap_or_else(|| vec![id])
+    fn page_index(&self, prepared: &Prepared, id: MediaId) -> Option<usize> {
+        if self.key != Some((prepared.revision, self.prefs.group_size)) {
+            return None;
+        }
+        presentation::page_for(&self.plan, prepared.position(id)?)
+    }
+    pub fn ids<'a>(&self, prepared: &'a Prepared, id: &'a MediaId) -> &'a [MediaId] {
+        self.page_index(prepared, *id)
+            .and_then(|i| prepared.view.sequence.get(self.plan[i].clone()))
+            .unwrap_or_else(|| std::slice::from_ref(id))
     }
     pub fn reset_clock(&mut self) {
         self.clock.reset();
@@ -81,12 +80,9 @@ impl Browser {
     ) -> Option<MediaId> {
         let groups = self.presentation.mode == Mode::Group;
         let current = if groups {
-            self.presentation
-                .plan
-                .iter()
-                .position(|p| p.ids.contains(&id))
+            self.presentation.page_index(prepared, id)
         } else {
-            prepared.view.sequence.iter().position(|i| *i == id)
+            prepared.position(id)
         }?;
         let count = if groups {
             self.presentation.plan.len()
@@ -106,7 +102,7 @@ impl Browser {
         }
         for _ in 0..count {
             let candidate = if groups {
-                let ids = &self.presentation.plan[target as usize].ids;
+                let ids = prepared.view.sequence.get(self.presentation.plan[target as usize].clone())?;
                 ids.first().copied().filter(|_| !ids.iter().any(|id| self.trash_blocks_media(*id)))
             } else {
                 prepared.view.sequence.get(target as usize).copied().filter(|id| !self.trash_blocks_media(*id))
@@ -324,7 +320,7 @@ impl Browser {
         self.routed_zoom = 0.;
         let records: Vec<_> = self
             .presentation
-            .ids(current)
+            .ids(prepared, &current)
             .iter()
             .filter_map(|id| prepared.lookup.get(id))
             .map(|i| prepared.snapshot.files[*i].clone())
